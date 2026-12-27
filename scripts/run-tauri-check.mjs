@@ -4,7 +4,8 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
-const binary = join(root, 'src-tauri', 'target', 'debug', 'booloo.exe');
+const profile = process.argv.includes('--release') ? 'release' : 'debug';
+const binary = join(root, 'src-tauri', 'target', profile, 'booloo.exe');
 const appVersion = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8')).version;
 if (!existsSync(binary)) throw new Error(`Build the app first: ${binary}`);
 
@@ -56,7 +57,7 @@ child.on('exit', code => {
   const settingsOk = settings?.hasApi && settings?.skinChoices === 2 &&
     settings?.importButton && settings?.confirmButton && settings?.hasExtraPanels === false &&
     settings?.hasLanguage === true &&
-    ['zh', 'en'].includes(settings?.languageValue) &&
+    ['system', 'zh', 'en'].includes(settings?.languageValue) &&
     ['退出', 'Quit'].includes(settings?.translatedQuit) &&
     // The updater has to answer with the version this build was compiled as, and
     // the panel has to have painted it.

@@ -1,4 +1,4 @@
-/** The lightweight desktop pet: one canvas, five built-in skins, or one photo. */
+/** The desktop pet canvas, shared by Bulu, imported packs and photos. */
 (() => {
   const canvas = document.getElementById('pet-canvas') as HTMLCanvasElement;
   const speech = document.getElementById('pet-speech') as HTMLDivElement;
@@ -31,55 +31,30 @@
     ctx.scale(next, next);
   }
 
-  // Bulu is the only built-in character; anything else on screen is the user's
-  // own imported picture (see `loadCustom`).
-  const sources: Record<string, string> = { bulu: '../assets/animated-pets/bulu.png' };
-  const sheets: Record<string, HTMLImageElement> = {};
-  for (const [skin, url] of Object.entries(sources)) {
-    const image = new Image(); image.src = url; sheets[skin] = image;
+  function artwork(file: string) {
+    const image = new Image();
+    image.onload = scheduleFrame;
+    image.src = '../assets/animated-pets/' + file;
+    return image;
   }
-  const buluActions = new Image();
-  buluActions.src = '../assets/animated-pets/bulu-actions.webp';
-  /**
-   * Bulu in the air: four poses built from the walking art by
-   * `scripts/build-bulu-airborne.mjs`, so a thrown pet flails instead of walking.
-   * Its own file, which is what keeps the walking animation untouched.
-   */
-  const buluAirborne = new Image();
-  buluAirborne.src = '../assets/animated-pets/bulu-airborne.png';
-// Row order must match ACTIONS in scripts/build-bulu-art.mjs.
-type PetAction = 'wave' | 'groom' | 'stretch' | 'yawn' | 'scratch';
-/** Which half of the pet a pointer landed on: the head, or everything below it. */
-type PetRegion = 'head' | 'body';
-const actionRows: Record<PetAction, number> = { wave: 0, groom: 1, stretch: 2, yawn: 3, scratch: 4 };
-/** Each atlas row is one action's whole sheet: 4x4 source frames in a row. */
-const ACTION_FRAMES = 16;
-/** One frame of the airborne wriggle stays on screen this long. */
-const AIRBORNE_FRAME_MS = 70;
-/**
- * The airborne strip is generated 9% small so a rotated pose still fits its cell
- * (`FIT_SCALE_FROM` in scripts/build-bulu-airborne.mjs). Drawing it that much
- * larger keeps the pet the same size on screen whether it is walking or flying.
- */
-const AIRBORNE_DRAW_SCALE = 1 / 0.91;
-/**
- * Bulu's blink. The idle row's last cell is a closed-eye pose baked into
- * bulu.png by scripts/build-bulu-blink.mjs; the pet holds it for BLINK_MS and
- * then waits BLINK_GAP +/- jitter before the next one, so the resting pose
- * breathes without turning into a twitch.
- */
-const BLINK_COLUMN = 3;
-const BLINK_MS = 150;
-const BLINK_GAP_MS = 3200;
-const BLINK_JITTER_MS = 5200;
-// The walking gait (frame length, body bob, ground covered per stride) lives in
-// lite-gait.ts, so the legs, the body and the window movement all read one clock.
-/**
- * Directions the sticker outline is stamped in. Diagonals are in the list so a
- * rounded silhouette has no gap at the corners.
- */
-const OUTLINE_OFFSETS: ReadonlyArray<readonly [number, number]> =
-  [[-1, 0], [1, 0], [0, -1], [0, 1], [-1, -1], [1, -1], [-1, 1], [1, 1]];
+  const bulu = artwork('bulu.png');
+  const buluWalk = artwork('bulu-walk.webp');
+  const buluAirborne = artwork('bulu-airborne.webp');
+  // Keep only the most recently requested action decoded. A single sheet
+  // of all five would use 34 MiB even if the pet never waved.
+  let clip: { kind: PetAction; image: HTMLImageElement } | null = null;
+  const actionMs = { wave: 1920, groom: 2140, stretch: 2360, yawn: 2200, scratch: 1860 };
+  type PetAction = keyof typeof actionMs;
+  type PetRegion = 'head' | 'body';
+  const ACTION_FRAMES = 48;
+  const REACH_MS = 215;
+  const TURN_MS = 320;
+  const LAND_MS = 460;
+  const BLINK_MS = 192;
+  const BLINK_GAP_MS = 3200;
+  const BLINK_JITTER_MS = 5200;
+  const OUTLINE_OFFSETS: ReadonlyArray<readonly [number, number]> =
+    [[-1, 0], [1, 0], [0, -1], [0, 1], [-1, -1], [1, -1], [-1, 1], [1, 1]];
   let activeAction: { kind: PetAction; started: number; duration: number } | null = null;
   let config: AppConfig | null = null;
   let custom: LitePreparedImage | null = null;
@@ -119,7 +94,18 @@ const OUTLINE_OFFSETS: ReadonlyArray<readonly [number, number]> =
    * `bounds` is the work-area box Rust computed for this throw (see
    * src/renderer/lite-throw.ts); the loop integrates it in `stepFlight`.
    */
-  let flight: { x: number; y: number; vx: number; vy: number; at: number; bounds: ThrowBounds } | null = null;
+  let flight: (ThrowState & {
+    at: number; bounds: ThrowBounds; visual: PetBox; scale: number;
+    elapsed: number; angle: number; phase: number;
+    impact: number; impactAt: number; turnAt: number; turnTo: -1 | 1;
+  }) | null = null;
+  let launchPending = false;
+  let gestureId = 0;
+  let landedAt = -Infinity;
+  let previousPose = '';
+  let poseStartedAt = 0;
+  let poseWake = Infinity;
+  let settleUntil = 0;
   /** The tail of the drag, sampled in screen px + ms, for the release velocity. */
   const dragSamples: ThrowSample[] = [];
   let nextWalk = performance.now() + 5000;
@@ -237,6 +223,9 @@ const OUTLINE_OFFSETS: ReadonlyArray<readonly [number, number]> =
 
   function stopWalking() {
     if (!walkUntil) return;
+    if (!pressed && !activeAction && !flight) {
+      landedAt = Math.min(performance.now(), walkUntil) - 220;
+    }
     walkUntil = 0;
     window.api.autoMoveStop();
     nextWalk = performance.now() + 4000 + Math.random() * 6000;
@@ -270,51 +259,78 @@ const OUTLINE_OFFSETS: ReadonlyArray<readonly [number, number]> =
   async function launchThrow(velocity: ThrowVelocity | null) {
     dragSamples.length = 0;
     if (!velocity) return;
+    const id = gestureId;
+    launchPending = true;
+    const visual = motionBox();
     try {
       const [x, y] = await window.api.getWindowPosition();
-      if (pressed || dragging) return;
-      // Rust owns the edges: this needs the work area, the monitor scale factor and
-      // the pet's silhouette, none of which the page can see. No box = no flight.
-      const bounds = throwBounds(await window.api.flightBounds(visibleRect));
-      if (!bounds) return;
-      flight = { x, y, vx: velocity.vx, vy: velocity.vy, at: performance.now(), bounds };
-      // Wakes the pet and stops any walk that was still running, so nothing else
-      // moves the window while the flight owns it.
+      if (id !== gestureId) return;
+      const box = throwBounds(await window.api.flightBounds(visual));
+      if (id !== gestureId || !box) return;
+      // The pointer and throw constants use CSS pixels. Only the native
+      // position and monitor bounds are expressed in physical pixels.
+      const scale = window.devicePixelRatio || 1;
+      const bounds = {
+        minX: box.minX / scale, maxX: box.maxX / scale,
+        minY: box.minY / scale, maxY: box.maxY / scale,
+      };
+      if (Math.abs(velocity.vx) > 120) facing = velocity.vx > 0 ? 1 : -1;
+      flight = { x: x / scale, y: y / scale, ...velocity, at: performance.now(), bounds, visual, scale,
+        elapsed: 0, phase: 0, angle: 0, impact: 0, impactAt: -Infinity,
+        turnAt: -Infinity, turnTo: facing };
       activity();
     } catch (error) {
       (window as unknown as Record<string, unknown>).__petError = `throw: ${String(error)}`;
+    } finally {
+      if (id === gestureId) launchPending = false;
     }
   }
 
-  /**
-   * One tick of the flight, then the window move that follows it.
-   *
-   * The move is fire-and-forget: `window_move_to` clamps to the monitor on the
-   * Rust side anyway, and awaiting an IPC round trip per frame would put the whole
-   * pet loop behind the animation frame it is drawing.
-   *
-   * Every frame of the flight — the landing one included — uses the plain move, so a
-   * flick is never pulled onto a screen edge: the throw ends exactly where friction,
-   * gravity and the bounce left it.
-   */
   function stepFlight(now: number) {
     if (!flight) return;
-    const next = throwStep(flight, now - flight.at, flight.bounds);
-    flight = next.settled ? null : { ...flight, x: next.x, y: next.y, vx: next.vx, vy: next.vy, at: now };
-    window.api.moveWindowTo(next.x, next.y);
+    const dt = Math.min(THROW_MAX_STEP_MS, Math.max(0, now - flight.at));
+    const next = throwStep(flight, dt, flight.bounds);
+    const { left, right, top, bottom } = next.hits;
+    if (left || right || top || bottom) {
+      flight.impactAt = now;
+      // Squash along the struck axis. A grazing contact barely registers.
+      flight.impact = Math.max(-1, Math.min(1, (
+        (left || right ? Math.abs(flight.vx) : 0) -
+        (top || bottom ? Math.abs(flight.vy) : 0)) / 1100));
+      if ((left || right) && Math.abs(next.vx) > 105 && next.vx * facing < 0) {
+        flight.turnAt = now;
+        flight.turnTo = next.vx > 0 ? 1 : -1;
+      }
+    }
+    if (now - flight.turnAt >= TURN_MS / 2) facing = flight.turnTo;
+    // The nose follows the arc. Ease through a rebound so a change in
+    // velocity can never flip the whole silhouette in a single frame.
+    const aim = throwTilt(next.vx) * 0.26 + facing * throwTilt(next.vy) * 0.49;
+    flight.angle += (aim - flight.angle) * (1 - Math.exp(-dt / 78));
+    flight.elapsed += dt;
+    if (now - flight.turnAt < TURN_MS) flight.phase = 0;
+    else if (flight.elapsed > REACH_MS) {
+      // Finish the final tail cycle at the same pose the landing starts on.
+      const remaining = Math.log(next.speed / THROW_STOP_SPEED) / -Math.log(THROW_FRICTION_PER_FRAME) * THROW_STEP_MS;
+      if (remaining < 720) flight.phase += (16 - flight.phase % 16) * dt / Math.max(dt, remaining + dt, 1);
+      else flight.phase += dt * (0.014 + Math.min(1, next.speed / 1300) * 0.012);
+    }
+    const { scale, visual } = flight;
+    void window.api.moveWindowTo(next.x * scale, next.y * scale, visual)
+      ?.catch(error => console.error('[lite-app] flight:', error));
+    if (next.settled) {
+      flight = null;
+      landedAt = now;
+      nextWalk = Math.max(nextWalk, now + 900);
+    } else {
+      Object.assign(flight, { x: next.x, y: next.y, vx: next.vx, vy: next.vy, at: now });
+    }
   }
 
-  /**
-   * Lean the pet into its travel while it is in the air.
-   *
-   * Cosmetic — the position is what the throw is about — but without it a thrown pet
-   * reads as a window that jumped. The sign is flipped when the art is mirrored, so
-   * the pet leans the same way on screen as it does in the unmirrored canvas.
-   */
   function leanForFlight(state: string, centerX: number, centerY: number, mirrored: boolean) {
     if (state !== 'thrown' || !flight) return;
     ctx.translate(centerX, centerY);
-    ctx.rotate(throwTilt(flight.vx) * (mirrored ? -1 : 1));
+    ctx.rotate(flight.angle * (mirrored ? -1 : 1));
     ctx.translate(-centerX, -centerY);
   }
 
@@ -409,7 +425,9 @@ const OUTLINE_OFFSETS: ReadonlyArray<readonly [number, number]> =
       blinkUntil = now + BLINK_MS;
       nextBlinkAt = now + BLINK_GAP_MS + Math.random() * BLINK_JITTER_MS;
     }
-    return now < blinkUntil ? BLINK_COLUMN : 0;
+    if (now >= blinkUntil) return 0;
+    const t = now - (blinkUntil - BLINK_MS);
+    return t < 20 ? 1 : t < 42 ? 2 : t < 102 ? 3 : t < 142 ? 2 : 1;
   }
 
   // ---------- software updates ----------
@@ -446,13 +464,33 @@ const OUTLINE_OFFSETS: ReadonlyArray<readonly [number, number]> =
     }
   }
 
+  function startAction(kind: PetAction, now: number) {
+    const action = { kind, started: now, duration: actionMs[kind] / gaitRate(config?.animSpeed) };
+    activeAction = action;
+    if (config?.skin === 'custom' || config?.skin === 'pack') return;
+    const image = actionImage(kind);
+    if (!image.complete) {
+      image.onload = () => {
+        // A cold decode must not skip the wind-up or revive an interrupted clip.
+        if (activeAction === action) action.started = performance.now();
+        scheduleFrame();
+      };
+    }
+  }
+
+  function actionImage(kind: PetAction) {
+    if (clip?.kind !== kind) clip = { kind, image: artwork('bulu-' + kind + '.webp') };
+    return clip.image;
+  }
+
   function playAction(name: string) {
-    if (!config || pressed || dragging || reminderRunning || !(name in actionRows)) return;
+    if (!config || pressed || dragging || reminderRunning || flight || launchPending ||
+        !Object.prototype.hasOwnProperty.call(actionMs, name)) return;
     const kind = name as PetAction;
     activity();
     clickUntil = 0;
     speech.hidden = true;
-    activeAction = { kind, started: performance.now(), duration: kind === 'stretch' ? 2500 : 2100 };
+    startAction(kind, performance.now());
   }
 
   function resetPetting() {
@@ -471,7 +509,7 @@ const OUTLINE_OFFSETS: ReadonlyArray<readonly [number, number]> =
    */
   function petStrokeMove(x: number, y: number, buttons: number) {
     const now = performance.now();
-    const region = buttons || pressed || dragging || reminderRunning || tray || now < pettingCooldownUntil
+    const region = buttons || pressed || dragging || flight || launchPending || reminderRunning || tray || now < pettingCooldownUntil
       ? null
       : regionAt(x, y);
     if (!region) {
@@ -525,7 +563,7 @@ const OUTLINE_OFFSETS: ReadonlyArray<readonly [number, number]> =
     const runId = ++reminderRunId;
     try {
       const [start, target] = await Promise.all([
-        window.api.getWindowPosition(), window.api.getWindowCenterTarget(visibleRect),
+        window.api.getWindowPosition(), window.api.getWindowCenterTarget(motionBox()),
       ]);
       if (runId !== reminderRunId) return false;
       facing = target[0] < start[0] ? -1 : 1;
@@ -538,6 +576,7 @@ const OUTLINE_OFFSETS: ReadonlyArray<readonly [number, number]> =
         await window.api.moveWindowTo(
           start[0] + (target[0] - start[0]) * eased,
           start[1] + (target[1] - start[1]) * eased,
+          motionBox(),
         );
         if (fraction >= 1) break;
         await new Promise(resolve => window.setTimeout(resolve, 32));
@@ -1243,11 +1282,13 @@ const OUTLINE_OFFSETS: ReadonlyArray<readonly [number, number]> =
   }
 
   window.setInterval(() => {
-    checkStandReminder();
-    checkHealthPlan();
-    checkHourlyChime();
-    checkReminders();
-    checkHunger();
+    if (!flight && !launchPending) {
+      checkStandReminder();
+      checkHealthPlan();
+      checkHourlyChime();
+      checkReminders();
+      checkHunger();
+    }
     const now = performance.now();
     if (statsFlushAt && now >= statsFlushAt) {
       statsFlushAt = 0;
@@ -1450,7 +1491,7 @@ const OUTLINE_OFFSETS: ReadonlyArray<readonly [number, number]> =
     // the flight for the position while it is in the air. The flight lasts a couple
     // of seconds at most (friction ends it), so nothing else is starved by this.
     if (flight) { stepFlight(now); return; }
-    if (!config || dragging || reminderRunning) return;
+    if (!config || dragging || pressed || launchPending || reminderRunning) return;
     if (activeAction) {
       if (now < activeAction.started + activeAction.duration) return;
       activeAction = null;
@@ -1458,7 +1499,7 @@ const OUTLINE_OFFSETS: ReadonlyArray<readonly [number, number]> =
     if (walkUntil && now >= walkUntil) stopWalking();
     // The pet stands still for a meal, the tray and the whole play session; the
     // hunger clock and the wand keep running from `checkCare`.
-    if (eating || tray || toy) return;
+    if (eating || tray || toy || now - landedAt < LAND_MS || clickUntil > now) return;
     // A pet holding up a reminder stays where the user can read it.
     if (!config.autoMove || walkUntil || now < nextWalk || signVisible() || currentState(now) === 'sleep') return;
     facing = Math.random() < 0.5 ? -1 : 1;
@@ -1473,23 +1514,115 @@ const OUTLINE_OFFSETS: ReadonlyArray<readonly [number, number]> =
     window.api.autoMoveStart(facing, gaitSpeed(gaitRate(config.animSpeed) * (packRate || 1), config.petScale));
   }
 
+  // Use one stable envelope for all of Bulu's stances. The transparent
+  // padding and bob must never push the native window around at an edge.
+  function motionBox(): PetBox {
+    if ((config?.skin === 'custom' && custom) || (config?.skin === 'pack' && pack)) return visibleRect;
+    const size = 132 * gaitSize(config?.petScale);
+    return { x: 150 - size / 2, y: 293 - size, w: size, h: size };
+  }
+
+  function drawBulu(now: number, state: string, action: typeof activeAction,
+                    walkElapsed: number, rate: number, dx: number, dy: number) {
+    const landing = Math.max(0, now - landedAt);
+    const held = dragging || launchPending;
+    const recovering = !held && !flight && !action && !pressed && state === 'idle' && landing < LAND_MS;
+    const name = held ? 'held' : flight ? 'flight' : recovering ? 'landing' : action?.kind ?? state;
+    if (name !== previousPose) {
+      previousPose = name;
+      poseStartedAt = now;
+    }
+    const elapsed = now - poseStartedAt;
+    const blink = blinkColumn(now, name, !!action);
+    let image = bulu, columns = 4, index = blink;
+    let sx = 1, sy = 1;
+    const size = 132 * gaitSize(config?.petScale);
+    if (held || flight || recovering) {
+      image = buluAirborne;
+      columns = 8;
+      index = 0;
+      if (flight) {
+        const launch = Math.min(1, flight.elapsed / REACH_MS);
+        index = launch < 1 ? Math.round(8 * launch * (2 - launch)) : 8 + Math.floor(flight.phase) % 16;
+        const turn = (now - flight.turnAt) / TURN_MS;
+        if (turn < 1) index = 32 + Math.round(7 * (1 - Math.abs(turn * 2 - 1)));
+        const contact = Math.min(1, (now - flight.impactAt) / 205);
+        const squash = flight.impact * Math.sin(Math.PI * contact) * (1 - contact);
+        sx = 1 - 0.13 * squash;
+        sy = 1 + 0.095 * squash;
+        // Keep the centre of mass steady as the front legs extend.
+        dy -= size * 0.025 * Math.sin(Math.PI * launch);
+      } else if (recovering) {
+        index = landing < 180 ? Math.round(8 * Math.max(0, 1 - landing / 158))
+          : 24 + Math.floor(8 * (landing - 180) / (LAND_MS - 180));
+        const touch = Math.max(0, 1 - Math.abs(landing - 200) / 95);
+        sx += 0.04 * touch;
+        sy -= 0.095 * touch;
+      } else if (elapsed < 105) {
+        index = 31 - Math.floor(8 * elapsed / 105);
+      }
+    } else if (action) {
+      image = actionImage(action.kind);
+      columns = 16;
+      const progress = Math.max(0, Math.min(1, (now - action.started) / action.duration));
+      // A short toy pounce is one reach and return, never a full sped-up wave.
+      index = toy?.pounce ? Math.round(12 * Math.sin(Math.PI * progress))
+        : Math.min(ACTION_FRAMES - 1, Math.floor(progress * ACTION_FRAMES));
+    } else if (state === 'walk') {
+      if (buluWalk.complete && buluWalk.naturalWidth) {
+        image = buluWalk;
+        columns = 16;
+        index = buluWalkFrame(walkElapsed, rate);
+        dy += 3 * size / 192;
+      } else index = 4 + gaitFrame(walkElapsed, rate);
+    } else if (state === 'sleep') {
+      // Close the eyes once. A small breathing cycle only needs a few
+      // wakeups per second, even if the display refreshes at 144 Hz.
+      index = 8 + Math.min(3, Math.floor(elapsed / 145));
+      sy += 0.019 * Math.sin(elapsed / 540);
+      poseWake = now + 80;
+    } else if (state === 'click') {
+      // React in place. Replaying the pounce row made even a tiny tap
+      // teleport a sitting cat sideways, sometimes starting mid-jump.
+      const t = Math.min(1, elapsed / 420);
+      const dip = Math.sin(2 * Math.PI * t) * (1 - t);
+      sx += 0.04 * dip;
+      sy -= 0.075 * dip;
+      index = t < 0.4 ? Math.round(3 * Math.sin(Math.PI * t / 0.4)) : 0;
+    }
+    if (!image.complete || !image.naturalWidth) {
+      image = bulu;
+      columns = 4;
+      index = 0;
+    }
+    if (!image.complete || !image.naturalWidth) return;
+    const cell = image.naturalWidth / columns;
+    const w = size * sx, h = size * sy;
+    const x = 150 - w / 2, y = 293 - h + dy;
+    ctx.imageSmoothingEnabled = true;
+    ctx.translate(dx, 0);
+    // Seated drawings have their plume on the left, profiles on the right.
+    const profile = image === buluAirborne || image === buluWalk || image === bulu && index >= 4;
+    const mirror = profile ? facing > 0 : facing < 0;
+    if (mirror) { ctx.translate(300, 0); ctx.scale(-1, 1); }
+    leanForFlight(state, 150, y + h * 0.55, mirror);
+    ctx.drawImage(image, index % columns * cell, Math.floor(index / columns) * cell, cell, cell, x, y, w, h);
+    visibleRect = { x: x + dx, y, w, h };
+    if (recovering) settleUntil = landedAt + LAND_MS;
+  }
+
   function draw(now: number) {
+    poseWake = Infinity;
     syncPixelRatio();
     ctx.clearRect(0, 0, 300, 300);
     // Airborne outranks everything the pet wanted to do: a thrown pet is being
     // flung, and the pose has to say so until it lands.
     const state: 'idle' | 'walk' | 'sleep' | 'click' | 'thrown' =
-      flight ? 'thrown' : dragging ? 'walk' : currentState(now);
+      flight ? 'thrown' : dragging || launchPending ? 'walk' : currentState(now);
     const action = activeAction && now < activeAction.started + activeAction.duration ? activeAction : null;
     const sizeScale = gaitSize(config?.petScale);
-    // The resting state is deliberately motionless: the pet only animates while it
-    // walks (auto-walk or dragging), clicks or sleeps.
-    //
-    // The walking gait is measured from the start of *this* walk (lite-gait.ts):
-    // the legs, the body bob and the glide Rust is running all read one phase, so
-    // the pet begins on a contact frame and the bob punctuates the steps instead
-    // of drifting through them. It used to be `Math.sin(now / 100)` — a 628 ms
-    // period against a 500 ms cycle — which read as floating rather than walking.
+    // Bulu's shoulders rise inside the walk drawing. Only imported art
+    // needs a separate body bob, driven by the same stride clock.
     if (state === 'walk') { if (!gaitStartedAt) gaitStartedAt = now; } else { gaitStartedAt = 0; }
     const walkElapsed = gaitStartedAt ? now - gaitStartedAt : 0;
     const gaitRateNow = gaitRate(config?.animSpeed);
@@ -1508,33 +1641,13 @@ const OUTLINE_OFFSETS: ReadonlyArray<readonly [number, number]> =
     // Bulu art rather than leaving the window blank.
     const target = config?.skin === 'custom' && custom ? 'custom'
       : config?.skin === 'pack' && pack ? 'pack'
-      : config?.skin && sheets[config.skin] ? config.skin : 'bulu';
+      : 'bulu';
 
     ctx.save();
-    ctx.globalAlpha = state === 'sleep' ? 0.78 : 1;
-    if (target === 'bulu' && state === 'thrown' && buluAirborne.complete && buluAirborne.naturalWidth) {
-      // Its own four-frame wriggle, not the walking row: legs pedalling in mid-air
-      // read as walking, which is exactly what a thrown pet must not look like.
-      const cell = buluAirborne.naturalWidth / 4;
-      const frame = Math.floor(now / AIRBORNE_FRAME_MS) % 4;
-      const size = 132 * sizeScale * AIRBORNE_DRAW_SCALE;
-      const x = 150 - size / 2 + shiftX, y = 293 - size + shiftY;
-      ctx.imageSmoothingEnabled = true;
-      if (facing > 0) {
-        ctx.translate(300, 0); ctx.scale(-1, 1);
-      }
-      leanForFlight(state, x + size / 2, y + size / 2, facing > 0);
-      ctx.drawImage(buluAirborne, frame * cell, 0, cell, cell, x, y, size, size);
-      visibleRect = { x, y, w: size, h: size };
-    } else if (target === 'bulu' && action && buluActions.complete && buluActions.naturalWidth) {
-      const cell = buluActions.naturalWidth / ACTION_FRAMES;
-      const progress = (now - action.started) / action.duration;
-      const column = Math.min(ACTION_FRAMES - 1, Math.max(0, Math.floor(progress * ACTION_FRAMES)));
-      const size = 132 * sizeScale;
-      const x = 150 - size / 2 + shiftX, y = 293 - size + shiftY;
-      ctx.imageSmoothingEnabled = true;
-      ctx.drawImage(buluActions, column * cell, actionRows[action.kind] * cell, cell, cell, x, y, size, size);
-      visibleRect = { x, y, w: size, h: size };
+    // Bulu has a painted sleeping pose. Fading it would tint the fur with the desktop.
+    ctx.globalAlpha = state === 'sleep' && target !== 'bulu' ? 0.78 : 1;
+    if (target === 'bulu') {
+      drawBulu(now, state, action, walkElapsed, gaitRateNow, shiftX, shiftY);
     } else if (target === 'custom' && custom) {
       const bounds = custom.bounds;
       const fit = Math.min(145 / bounds.width, 148 / bounds.height) * sizeScale;
@@ -1573,7 +1686,12 @@ const OUTLINE_OFFSETS: ReadonlyArray<readonly [number, number]> =
         // A walk is measured from the start of the walk (the gait's clock), every
         // other animation from the moment it was selected.
         const elapsed = state === 'walk' ? walkElapsed : now - packAnimationStartedAt;
-        const slot = animation.frames[litePackFrameIndex(animation, elapsed)];
+        const frameIndex = litePackFrameIndex(animation, elapsed);
+        if (animation.frames.length > 1 && (animation.loop !== false || frameIndex < animation.frames.length - 1)) {
+          const ms = 1000 / (Number(animation.fps) > 0 ? Number(animation.fps) : 8);
+          poseWake = now + ms - elapsed % ms;
+        }
+        const slot = animation.frames[frameIndex];
         const frame = litePackFrameRect(definition, slot);
         const fit = Math.min(148 / frame.w, 148 / frame.h) * sizeScale * (Number(definition.sprite.scale) || 1);
         const width = frame.w * fit, height = frame.h * fit;
@@ -1585,38 +1703,6 @@ const OUTLINE_OFFSETS: ReadonlyArray<readonly [number, number]> =
         leanForFlight(state, x + width / 2, y + height / 2, facing > 0);
         ctx.drawImage(pack.sheet, frame.x, frame.y, frame.w, frame.h, x, y, width, height);
         visibleRect = { x, y, w: width, h: height };
-      }
-    } else {
-      const image = sheets[target];
-      if (image?.complete && image.naturalWidth) {
-        const cell = image.naturalWidth / 4;
-        // In the air the legs cycle faster than a walk: the same four frames, read
-        // as flailing rather than as stepping.
-        const frame = state === 'walk' ? gaitFrame(walkElapsed, gaitRateNow)
-          : Math.floor(now / (state === 'thrown' ? 60 : 220)) % 4;
-        // Bulu's resting pose blinks; walking, sleeping and the click answer play
-        // their own frames. The blink cell only exists in the bundled sheet, so an
-        // imported picture is never asked for one.
-        const blink = target === 'bulu' ? blinkColumn(now, state, !!action) : 0;
-        const column = target === 'bulu' && state === 'idle' ? blink : frame;
-        const row = action ? action.kind === 'yawn' ? 2 : 3
-          // Only reached when the airborne strip failed to load: the walk row is the
-          // stand-in, and it is drawn faster in the air than on the ground.
-          : state === 'walk' || state === 'thrown' ? 1
-          : state === 'sleep' ? 2 : state === 'click' ? 3 : 0;
-        const size = 132 * sizeScale;
-        const x = 150 - size / 2 + shiftX, y = 293 - size + bob + shiftY;
-        // Bulu is a drawn illustration: smoothing preserves the fur details
-        // when the 192 px poses are scaled to the on-screen size.
-        ctx.imageSmoothingEnabled = true;
-        // The original default sheet faces left in every row. Mirror it when
-        // the pet moves right, including its walking row.
-        if (facing > 0) {
-          ctx.translate(300, 0); ctx.scale(-1, 1);
-        }
-        leanForFlight(state, x + size / 2, y + size / 2, facing > 0);
-        ctx.drawImage(image, column * cell, row * cell, cell, cell, x, y, size, size);
-        visibleRect = { x, y, w: size, h: size };
       }
     }
     ctx.restore();
@@ -1631,7 +1717,7 @@ const OUTLINE_OFFSETS: ReadonlyArray<readonly [number, number]> =
   async function pollEdge(now: number) {
     if (!walkUntil || now - lastEdgePoll < 260) return;
     lastEdgePoll = now;
-    const gaps = await window.api.windowEdgeGaps(visibleRect).catch(() => null);
+    const gaps = await window.api.windowEdgeGaps(motionBox()).catch(() => null);
     if (gaps && (facing < 0 ? gaps.left : gaps.right) < 16) stopWalking();
   }
 
@@ -1650,13 +1736,13 @@ const OUTLINE_OFFSETS: ReadonlyArray<readonly [number, number]> =
    * Is anything on screen moving by itself right now?
    *
    * Every reason to keep drawing at full rate has to be in here, or the pet freezes
-   * until something else wakes it: the flight integrates, a drag plays the walking
-   * gait, a held button can still become a long press, a reminder trip walks the pet
+   * until something else wakes it: flight and recovery, dragging and long
+   * presses, a reminder trip that walks the pet
    * to the middle of the screen, and the states that read the clock (`walk` / `click`
    * body bob, the tray, a meal, the feather wand) all animate from `now`.
    */
   function animating(now: number): boolean {
-    if (flight || dragging || pressed || reminderRunning) return true;
+    if (flight || launchPending || dragging || pressed || reminderRunning || now < settleUntil) return true;
     if (walkUntil > now || clickUntil > now) return true;
     if (activeAction && now < activeAction.started + activeAction.duration) return true;
     if (tray || eating || toy) return true;
@@ -1665,12 +1751,14 @@ const OUTLINE_OFFSETS: ReadonlyArray<readonly [number, number]> =
 
   /** When a sleeping loop has to look again, in milliseconds from now. */
   function nextWakeDelay(now: number): number {
-    let wake = now + IDLE_WAKE_MS;
-    // Blinking is the only sub-second event of an idle pet, and the closed-eye
-    // frame is held for 150 ms: both edges of it are deadlines, or the eyes would
-    // stay shut until the next heartbeat.
-    if (blinkUntil > now) wake = Math.min(wake, blinkUntil);
-    else if (nextBlinkAt > now) wake = Math.min(wake, nextBlinkAt);
+    let wake = Math.min(now + IDLE_WAKE_MS, poseWake);
+    // Both eyelids use intermediate poses. Wake only for the next one.
+    if (blinkUntil > now) {
+      const start = blinkUntil - BLINK_MS;
+      for (const edge of [20, 42, 102, 142, BLINK_MS]) {
+        if (start + edge > now) { wake = Math.min(wake, start + edge); break; }
+      }
+    } else if (nextBlinkAt > now) wake = Math.min(wake, nextBlinkAt);
     if (activeAction) wake = Math.min(wake, activeAction.started + activeAction.duration);
     if (walkUntil > now) wake = Math.min(wake, walkUntil);
     if (sleepUntil > now) wake = Math.min(wake, sleepUntil);
@@ -1767,7 +1855,7 @@ const OUTLINE_OFFSETS: ReadonlyArray<readonly [number, number]> =
     longPressFired = true;
     // Held too long: the pet stops enjoying it, scratches its head and asks.
     activity();
-    activeAction = { kind: 'scratch', started: now, duration: 2100 };
+    startAction('scratch', now);
     say(liteT('lite.pet.longPress'), 2600);
     bumpAchievement('holds');
     settleAchievements();
@@ -1791,7 +1879,7 @@ const OUTLINE_OFFSETS: ReadonlyArray<readonly [number, number]> =
     catch { return px >= visibleRect.x && px <= visibleRect.x + visibleRect.w && py >= visibleRect.y && py <= visibleRect.y + visibleRect.h; }
   }
   (window as unknown as { __boolooHitTest: (x: number, y: number) => boolean }).__boolooHitTest = hit;
-  (window as unknown as { __boolooVisualBounds: () => PetBox }).__boolooVisualBounds = () => visibleRect;
+  (window as unknown as { __boolooVisualBounds: () => PetBox }).__boolooVisualBounds = motionBox;
 
   window.api.onFileDrop(({ paths, position }) => {
     if (config?.fileDropReactions === false || !Array.isArray(paths) || paths.length === 0 ||
@@ -1858,7 +1946,11 @@ const OUTLINE_OFFSETS: ReadonlyArray<readonly [number, number]> =
     scheduleFrame();
     // Grabbing a pet in mid-air catches it: the flight ends where it was caught,
     // and the drag that follows starts from there like any other.
+    gestureId++;
+    launchPending = false;
     flight = null;
+    landedAt = -Infinity;
+    clickUntil = 0;
     dragSamples.length = 0;
     sampleDrag(event.screenX, event.screenY);
     // A tap on a treat feeds it; a tap anywhere else on the pet while the tray is
@@ -1880,7 +1972,7 @@ const OUTLINE_OFFSETS: ReadonlyArray<readonly [number, number]> =
     pressRegion = regionAt(event.offsetX, event.offsetY) ?? 'body';
     pressStartedAt = performance.now();
     longPressFired = false;
-    activity(); window.api.dragBegin(visibleRect);
+    activity(); window.api.dragBegin(motionBox());
   });
   function release() {
     if (!pressed) return;
@@ -1891,11 +1983,16 @@ const OUTLINE_OFFSETS: ReadonlyArray<readonly [number, number]> =
     // whether the drop may dock the pet to a screen edge — a flick starts its flight
     // from exactly where the cursor is, so the magnet stays out of that gesture.
     const velocity = wasDragging ? throwRelease(dragSamples) : null;
-    window.api.dragEnd(visibleRect, !velocity);
+    window.api.dragEnd(motionBox(), !velocity);
     pressed = false; dragging = false; canvas.style.cursor = 'grab';
     // A drag that ended fast enough becomes a throw; anything slower is a
     // placement, and the pet simply stays where it was dropped.
-    if (wasDragging) { void launchThrow(velocity); return; }
+    if (wasDragging) {
+      if (!velocity) landedAt = performance.now() - 160;
+      void launchThrow(velocity);
+      return;
+    }
+    if (longPressFired) return;
     // A tap answers from where the pet was touched; two taps in quick succession
     // are read as affection rather than as two pokes.
     const now = performance.now();

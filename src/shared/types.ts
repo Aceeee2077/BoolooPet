@@ -586,10 +586,9 @@ interface PetApi {
   petAssetUrl(path: string): string | undefined;
   /** Move the pet window by a delta (dx/dy) */
   moveWindow(dx: number, dy: number): void;
-  /** Move the pet window to absolute screen coordinates (clamped to the display work
-   *  area). Deliberately never edge-snaps: this is what a thrown pet flies on, and the
-   *  magnet must not bend a trajectory or a landing. */
-  moveWindowTo(x: number, y: number): Promise<void> | void;
+  /** Absolute physical position without edge snapping. Pass the same CSS-pixel
+   *  box as flightBounds during a throw. Omit it to keep the entire window inside. */
+  moveWindowTo(x: number, y: number, visualBounds?: PetBox): Promise<void> | void;
   /** Target native window position that puts the visible pet at the work-area center. */
   getWindowCenterTarget(visualBounds?: PetBox): Promise<[number, number]>;
   /** Begin a drag: main captures the window position + cursor offset (anchor) synchronously. */

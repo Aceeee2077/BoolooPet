@@ -116,7 +116,7 @@ const LITE_SETTINGS_CHECK_JS: &str = r#"
     importButton: !!document.getElementById('choose-image'),
     confirmButton: !!document.getElementById('confirm-image'),
     hasLanguage: !!document.getElementById('language'),
-    languageValue: document.getElementById('language')?.value ?? null,
+    languageValue: document.querySelector('#language [aria-pressed="true"]')?.dataset.locale ?? null,
     translatedQuit: typeof window.liteT === 'function' ? window.liteT('lite.menu.quit') : null,
     hasExtraPanels: !!document.getElementById('wardrobe-root') || !!document.getElementById('ai-enabled'),
     hasUpdatePanel: !!document.getElementById('update-panel'),
@@ -156,11 +156,12 @@ const LITE_SETTINGS_CHECK_JS: &str = r#"
   // read it back, then take it out again.
   try {
     const at = Date.now() + 60_000;
-    const saved = await window.api.setConfig({ reminders: [{ id: 'selfcheck', text: 'selfcheck', at }] });
+    const original = (await window.api.getConfig()).reminders ?? [];
+    const saved = await window.api.setConfig({ reminders: [...original, { id: 'selfcheck', text: 'selfcheck', at }] });
     out.reminderRoundTrip = Array.isArray(saved.reminders) &&
       saved.reminders.some(item => item.id === 'selfcheck' && item.at === at);
-    const cleared = await window.api.setConfig({ reminders: [] });
-    out.reminderCleared = Array.isArray(cleared.reminders) && cleared.reminders.length === 0;
+    const cleared = await window.api.setConfig({ reminders: original });
+    out.reminderCleared = JSON.stringify(cleared.reminders) === JSON.stringify(original);
   } catch (error) { out.reminderError = String(error); }
   await window.__TAURI__.core.invoke('probe_report', { payload: JSON.stringify(out) });
 })();
@@ -261,6 +262,12 @@ fn spawn_self_check(app: &AppHandle) {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    // The integration probe writes a reminder and exercises the position
+    // saver. Give it its own config, cache and single-instance identity.
+    let mut context = tauri::generate_context!();
+    if std::env::var("BOOLOO_SELFCHECK").is_ok() {
+        context.config_mut().identifier.push_str(".selfcheck");
+    }
     tauri::Builder::default()
         // Must be the first plugin registered: it has to exit the process before any
         // other plugin (tray icon, windows, updater) gets a chance to set itself up.
@@ -302,6 +309,9 @@ pub fn run() {
             #[cfg(target_os = "macos")]
             app.set_activation_policy(tauri::ActivationPolicy::Accessory);
             let config = config::init(app.handle());
+            if std::env::var("BOOLOO_SELFCHECK").is_ok() {
+                config.apply(&serde_json::json!({ "updateAutoCheck": false, "autoMove": false }));
+            }
             app.manage(config);
             app.manage(window::DragState::default());
             app.manage(updater::DownloadedState::default());
@@ -386,6 +396,6 @@ pub fn run() {
             backup::backup_export,
             backup::backup_import,
         ])
-        .run(tauri::generate_context!())
+        .run(context)
         .expect("error while running Booloo");
 }

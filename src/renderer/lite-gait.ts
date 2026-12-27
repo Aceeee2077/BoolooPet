@@ -101,6 +101,12 @@ function gaitFrame(elapsedMs: number, rate: number = 1): number {
   return Math.floor(gaitPhase(elapsedMs, rate)) % GAIT_FRAMES;
 }
 
+// Each of the four contacts in the base sheet now has four in-betweens
+// including the contact itself. The stride and pack reference fps stay fixed.
+function buluWalkFrame(elapsedMs: number, rate: number = 1): number {
+  return Math.floor(gaitPhase(elapsedMs, rate) * 4) % 16;
+}
+
 /**
  * How far the body sinks, in canvas px: two dips per stride, one per step.
  *

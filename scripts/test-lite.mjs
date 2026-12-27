@@ -314,15 +314,15 @@ const windowRs = readFileSync(join(process.cwd(), 'src-tauri', 'src', 'window.rs
 assert.match(windowRs, /snap_if_enabled\(&window, anchor\.visual_bounds/,
   'a drag has to apply the magnet while the button is still down');
 assert.match(windowRs, /fn snap_position/, 'the snap rule has to stay a shared pure function');
-// …and the throw stays out of it. A flick flies on `window_move_to`, which clamps the
-// whole window and never asks for the magnet, and the release tells Rust not to dock.
-// Both halves matter: snapping the landing would move a pet that was never dragged.
-assert.match(windowRs, /pub fn window_move_to\([\s\S]{0,400}?clamp_whole_window/,
-  'the flight move must not depend on the snap setting');
+// Launch bounds and actual moves use the same visual limits. The magnet
+// still applies only during a deliberate drag and placement.
+assert.match(windowRs, /pub fn window_move_to\([\s\S]{0,400}?clamp_to_monitor\(&window, x, y, visual\)/);
+assert.match(windowRs, /fn clamp_to_monitor\([\s\S]{0,300}?flight_limits\(window, visual\)/);
+assert.match(windowRs, /pub fn window_flight_bounds\([\s\S]{0,300}?flight_limits\(&window, visual\)/);
 assert.doesNotMatch(windowRs, /snapIfEnabled|window_move_and_snap/,
   'the throw path must not acquire a snapping variant later');
 const liteApp = readFileSync(join(process.cwd(), 'src', 'renderer', 'lite-app.ts'), 'utf8');
-assert.match(liteApp, /dragEnd\(visibleRect, !velocity\)/,
+assert.match(liteApp, /dragEnd\(motionBox\(\), !velocity\)/,
   'a flick has to release without letting the drop dock the pet');
 assert.doesNotMatch(liteApp, /moveWindowAndSnap/, 'the landing move must stay a plain move');
 
@@ -471,21 +471,10 @@ for (const [readme, expected, other] of [
   for (const image of images) assert.ok(existsSync(join(process.cwd(), image)), `${image} is missing`);
 }
 
-const actionAtlas = join(process.cwd(), 'dist', 'assets', 'animated-pets', 'bulu-actions.webp');
-const actionMeta = await sharp(actionAtlas).metadata();
-// One 192 px row per action and 16 frames per row: each source sheet is a 4x4 grid
-// of animation frames, flattened into the row in reading order.
 const actionCell = 192;
-const actionFrames = 16;
-assert.equal(actionMeta.width, actionCell * actionFrames);
-assert.equal(actionMeta.height, actionCell * 5);
-assert.equal(actionMeta.hasAlpha, true);
-// The atlas and the right-click menu must agree on how many actions exist —
-// adding a button without a pose row (or the other way round) fails here.
 const menuHtml = readFileSync(join(renderer, 'menu.html'), 'utf8');
 const menuActions = [...menuHtml.matchAll(/data-action="action:([a-z]+)"/g)].map(match => match[1]);
-assert.equal(actionMeta.height / actionCell, menuActions.length,
-  `the atlas has ${actionMeta.height / actionCell} pose rows but the menu offers ${menuActions.length} actions`);
+assert.equal(menuActions.length, 5);
 assert.ok(/data-action="reminders"/.test(menuHtml), 'the pet menu should offer the reminder entry');
 // The menu is a fixed-size window: the page's box and the size Rust builds it
 // with have to agree, or the last entry is clipped off the bottom.
@@ -496,23 +485,6 @@ const windowHeight = /inner_size\(188\.0,\s*(\d+(?:\.\d+)?)\)/.exec(traySource)?
 assert.ok(menuHeight && windowHeight, 'the pet menu height should be declared in both places');
 assert.equal(Number(menuHeight), Number(windowHeight),
   `lite-menu.css is ${menuHeight}px tall but the window is built ${windowHeight}px tall`);
-for (let row = 0; row < actionMeta.height / actionCell; row++) {
-  const frames = [];
-  for (let col = 0; col < actionFrames; col++) {
-    const frame = await sharp(actionAtlas)
-      .extract({ left: col * actionCell, top: row * actionCell, width: actionCell, height: actionCell })
-      .ensureAlpha().raw().toBuffer();
-    let opaque = 0;
-    for (let pixel = 3; pixel < frame.length; pixel += 4) if (frame[pixel] > 16) opaque++;
-    assert.ok(opaque > 1000, `Bulu action row ${row}, frame ${col} is empty`);
-    frames.push(frame);
-  }
-  assert.notDeepEqual(frames[0], frames[8], `Bulu action row ${row} does not move`);
-}
-
-// The base sheet: idle / walk / sleep / click, now at the atlas' 192 px cells so
-// the resting state is as crisp as an action. Idle is a *still* pose — the pet must
-// not move on its own, only walking (auto-walk or dragging) animates.
 const sheetPath = join(process.cwd(), 'dist', 'assets', 'animated-pets', 'bulu.png');
 const sheetMeta = await sharp(sheetPath).metadata();
 assert.equal(sheetMeta.width, actionCell * 4);
@@ -521,8 +493,77 @@ const sheetFrame = (row, col) => sharp(sheetPath)
   .extract({ left: col * actionCell, top: row * actionCell, width: actionCell, height: actionCell })
   .ensureAlpha().raw().toBuffer();
 const idleFrames = [await sheetFrame(0, 0), await sheetFrame(0, 1), await sheetFrame(0, 2)];
-assert.deepEqual(idleFrames[1], idleFrames[0], 'the idle state must not animate');
-assert.deepEqual(idleFrames[2], idleFrames[0], 'the idle state must not animate');
+
+// Compare grey and cream fur separately, so changing the amount of visible
+// back or belly cannot disguise a red cast or a sudden loss of warmth.
+function coatPalette(data, offset, width) {
+  const grey = [0,0,0], cream = [0,0,0];
+  for (let y = 0; y < actionCell; y++) for (let x = 0; x < actionCell; x++) {
+    const i = (offset + y*width + x)*4;
+    if (data[i+3] < 224) continue;
+    const r = data[i], g = data[i+1], b = data[i+2];
+    if (r-g > 24 || g-b > 24) continue; // skip eyes, ears and nose
+    const luma = .299*r + .587*g + .114*b;
+    const band = luma > 215 ? cream : luma > 64 && luma < 140 ? grey : null;
+    if (!band) continue;
+    band[0] += r-g;
+    band[1] += g-b;
+    band[2]++;
+  }
+  return [grey, cream].flatMap(([rg,gb,count]) => [rg/count,gb/count]);
+}
+const idlePalette = coatPalette(idleFrames[0], 0, actionCell);
+
+// Decode each clip once. Check the visible edges, contact line and change in
+// coverage across every pair of frames, including the seam on looping clips.
+async function clipFrames(name, columns, rows) {
+  const file = join(process.cwd(), 'dist', 'assets', 'animated-pets', 'bulu-' + name + '.webp');
+  const { data, info } = await sharp(file).raw().toBuffer({ resolveWithObject: true });
+  assert.equal(info.width, columns * actionCell);
+  assert.equal(info.height, rows * actionCell);
+  assert.equal(info.channels, 4);
+  const frames = [];
+  for (let i = 0; i < columns*rows; i++) {
+    const mask = Buffer.alloc(actionCell ** 2);
+    const offset = Math.floor(i/columns)*actionCell*info.width + (i%columns)*actionCell;
+    const colours = coatPalette(data, offset, info.width);
+    assert.ok(colours.every((c,j) => Math.abs(c-idlePalette[j]) < 2),
+      name + ' frame ' + i + ' fur differs from idle ' + colours.join(', '));
+    let opaque = 0, bottom = 0, border = 0;
+    for (let y = 0; y < actionCell; y++) {
+      const start = offset + y*info.width;
+      for (let x = 0; x < actionCell; x++) {
+        const alpha = data[(start+x)*4+3];
+        mask[y*actionCell+x] = alpha;
+        if (alpha < 100) continue;
+        bottom = y;
+        opaque++;
+        if (x === 0 || y === 0 || x === actionCell-1 || y === actionCell-1) border++;
+      }
+    }
+    assert.ok(opaque > 3000, name + ' missing pose ' + i);
+    assert.equal(border, 0, name + ' clipped at frame ' + i);
+    frames.push({ mask, bottom });
+  }
+  return frames;
+}
+function coverageChange(a, b) {
+  return a.mask.reduce((sum, value, i) => sum + Math.abs(value - b.mask[i]), 0) / 255;
+}
+for (const name of menuActions) {
+  const frames = await clipFrames(name, 16, 3);
+  assert.ok(frames.every(f => Math.abs(f.bottom-181) <= 3), name + ' should keep the paws planted');
+  assert.ok(coverageChange(frames[0], frames[24]) > 250, name + ' should animate');
+  assert.ok(coverageChange(frames[0], frames[47]) < 5, name + ' should return to its opening pose');
+  assert.ok(new Set(frames.map(f => f.mask.toString('base64'))).size >= 24, name + ' needs distinct poses');
+}
+const stepsAtlas = await clipFrames('walk', 16, 1);
+assert.ok(stepsAtlas.every(f => Math.abs(f.bottom - 177) <= 2));
+assert.ok(coverageChange(stepsAtlas[0], stepsAtlas[15]) < 1000, 'walk loop seam');
+
+// The base sheet includes open, two intermediate and fully closed eyelids.
+assert.notDeepEqual(idleFrames[1], idleFrames[0], 'first intermediate eyelid');
+assert.notDeepEqual(idleFrames[2], idleFrames[1], 'second intermediate eyelid');
 // The fourth idle cell is the blink pose baked by scripts/build-bulu-blink.mjs:
 // the same picture with both eyes closed, so the silhouette may not change and
 // nothing outside the band across the eyes may move.
@@ -626,7 +667,10 @@ assert.ok(gait.gaitBob(100, 1) < gait.gaitBob(0, 1), 'and it is in step with the
 assert.ok(gait.gaitBob(200, 1) > gait.gaitBob(125, 1));
 const appSource = readFileSync(join(process.cwd(), 'src', 'renderer', 'lite-app.ts'), 'utf8');
 assert.match(appSource, /gaitBob\(walkElapsed/);
-assert.match(appSource, /gaitFrame\(walkElapsed/);
+assert.match(appSource, /buluWalkFrame\(walkElapsed/);
+for (const rate of [0.5, 1, 2]) {
+  for (let i = 0; i <= 16; i++) assert.equal(gait.buluWalkFrame(i * 31.25 / rate, rate), i % 16);
+}
 assert.match(appSource, /gaitSpeed\(gaitRate\(config\.animSpeed\)/, 'the glide speed comes from the gait');
 assert.match(readFileSync(join(renderer, 'index.html'), 'utf8'), /lite-gait\.js/);
 
@@ -1140,67 +1184,23 @@ assert.match(throwWindow, /pub fn window_flight_bounds/);
 assert.match(throwWindow, /fn position_limits/);
 assert.match(libSource, /window::window_flight_bounds/);
 
-// ---- the airborne strip -----------------------------------------------------
-// A thrown pet plays its own poses out of its own file. The generator behind it only
-// ever *reads* bulu.png, which is what makes "the walking animation does not change"
-// a property of the build instead of a promise.
-const airbornePath = join(process.cwd(), 'dist', 'assets', 'animated-pets', 'bulu-airborne.png');
-assert.ok(existsSync(airbornePath), 'the airborne strip has to ship next to the other atlases');
-const airborneMeta = await sharp(airbornePath).metadata();
-assert.equal(airborneMeta.height, actionCell, 'the airborne strip is one row of cells');
-assert.equal(airborneMeta.width, actionCell * 4, 'four airborne poses');
-assert.equal(airborneMeta.hasAlpha, true);
-const airborneFrame = (col) => sharp(airbornePath)
-  .extract({ left: col * actionCell, top: 0, width: actionCell, height: actionCell })
-  .ensureAlpha().raw().toBuffer();
-const airborneFrames = [await airborneFrame(0), await airborneFrame(1), await airborneFrame(2), await airborneFrame(3)];
-for (const [index, frame] of airborneFrames.entries()) {
-  let opaque = 0;
-  let minX = actionCell, minY = actionCell, maxX = -1, maxY = -1;
-  for (let pixel = 3; pixel < frame.length; pixel += 4) {
-    if (frame[pixel] <= 16) continue;
-    const at = pixel - 3;
-    const x = (at / 4) % actionCell, y = Math.floor(at / 4 / actionCell);
-    opaque++;
-    if (x < minX) minX = x;
-    if (y < minY) minY = y;
-    if (x > maxX) maxX = x;
-    if (y > maxY) maxY = y;
-  }
-  assert.ok(opaque > 3000, `airborne frame ${index} is empty (${opaque} px)`);
-  // A rotated pose that reaches the cell edge was clipped by the generator, which
-  // fails its own build rather than shipping a sliced head.
-  assert.ok(minX > 0 && minY > 0 && maxX < actionCell - 1 && maxY < actionCell - 1,
-    `airborne frame ${index} touches its cell edge (${minX},${minY}..${maxX},${maxY})`);
+// The first eight frames are dedicated to launch / recovery. The following
+// sixteen are a continuous airborne cycle, with independent feet and tail.
+const air = await clipFrames('airborne', 8, 5);
+assert.ok(air[0].bottom - air[8].bottom > 16, 'front paws lift on release');
+assert.ok(coverageChange(air[8], air[16]) > 900, 'the cat tucks its paws in the air');
+for (let i = 0; i < 24; i++) {
+  const change = coverageChange(air[i], i === 23 ? air[8] : air[i+1]);
+  assert.ok(change > 15 && change < 2500, 'airborne discontinuity at ' + i + ' (' + change + ')');
 }
-assert.notDeepEqual(airborneFrames[0], airborneFrames[2], 'the airborne loop has to move');
-// And it must not be the walking row: legs pedalling in mid-air was the bug.
-for (const [index, frame] of airborneFrames.entries()) {
-  for (let column = 0; column < 4; column++) {
-    assert.notDeepEqual(frame, await sheetFrame(1, column),
-      `airborne frame ${index} is a copy of walking pose ${column}`);
-  }
-}
+assert.ok(coverageChange(air[24], air[31]) > 3000, 'gather the legs and sit up');
+assert.ok(coverageChange(air[32], air[39]) > 3000, 'turn through a forward-facing pose');
 assert.match(appSource, /buluAirborne/);
-assert.match(appSource, /AIRBORNE_FRAME_MS/);
-assert.match(readFileSync(join(process.cwd(), 'scripts', 'copy-assets.mjs'), 'utf8'), /bulu-airborne\.png/);
 const packageJson = JSON.parse(readFileSync(join(process.cwd(), 'package.json'), 'utf8'));
-assert.match(packageJson.scripts['bulu-art'], /build-bulu-airborne\.mjs/,
-  'npm run bulu-art has to rebuild the airborne strip too');
-assert.ok(existsSync(join(process.cwd(), 'scripts', 'build-bulu-airborne.mjs')));
-assert.match(readFileSync(join(process.cwd(), 'scripts', 'build-bulu-airborne.mjs'), 'utf8'),
-  /must only read it/, 'the generator has to prove bulu.png came out unchanged');
-// The strip is built smaller than the walking art so a rotated pose fits its cell,
-// and the renderer draws it that much larger to keep the pet the same size. Two
-// numbers in two files have to agree, so they are checked against each other.
-const generatorSource = readFileSync(join(process.cwd(), 'scripts', 'build-bulu-airborne.mjs'), 'utf8');
-const fitScale = Number(/const FIT_SCALE = ([\d.]+);/.exec(generatorSource)?.[1]);
-assert.ok(fitScale > 0.5 && fitScale < 1, `unreadable FIT_SCALE in the generator: ${fitScale}`);
-// The renderer draws the strip `1 / scale` larger, so its divisor has to be the
-// generator's scale — the same number written in two files, checked here.
-const drawDivisor = Number(/const AIRBORNE_DRAW_SCALE = 1 \/ ([\d.]+);/.exec(appSource)?.[1]);
-assert.ok(Math.abs(drawDivisor - fitScale) < 1e-9,
-  `the strip is generated at ${fitScale} but the renderer compensates for ${drawDivisor}`);
+assert.match(packageJson.scripts['bulu-art'], /bulu-motion/);
+for (const script of ['walk', 'airborne', 'clips']) {
+  assert.ok(packageJson.scripts['bulu-motion'].includes('build-bulu-' + script + '.mjs'));
+}
 console.log('Weekly summary (week totals, streak, verdict): passed');
 console.log('Pet packs (frames, grid, wiring, dictionary): passed');
 console.log('Thrown pet: release judgement, friction, four walls, airborne strip: passed');

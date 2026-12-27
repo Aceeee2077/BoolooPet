@@ -9,17 +9,16 @@
 // Why 192: the pet is drawn at 132 CSS px (x devicePixelRatio, up to ~1.6x with
 // the size setting), so a 64 px frame would be stretched 2.6-4.1x and look soft.
 //
-// bulu.png uses the idle and walking poses from the original "默认状态" sheet.
-// Sleep and click still use the old 64 px source because their complete frame
-// sequences have not been recovered.
+// All four rows of bulu.png come from the original "默认状态" sheet.
 //
 // The five action sheets were drawn in a different pass than the default pose
 // and arrived with a heavy black contour, a darker palette and a hard alpha
 // edge, so the pet changed style the moment an action played. `cleanSilhouette`
-// and the tone match below put them back on the default pose's rendering.
+// and the tone match below prepare the key drawings. bulu-palette.mjs matches
+// individual coat and eye colours to the seated pose when baking the clips.
 //
-// src/renderer/lite-app.ts derives everything from the image: the sheet cell is
-// `naturalWidth / 4`, and an atlas row is `ACTION_FRAMES` wide.
+// The base and key drawings are tracked. Rebuild just the playable clips
+// from them with npm run bulu-motion, without the private authoring sheets.
 //
 //   npm run bulu-art
 //
@@ -39,8 +38,7 @@ const actionPreview = path.join(sourceDir, 'bulu-actions-preview.png');
 const walkPreview = path.join(sourceDir, 'bulu-walk-preview.png');
 
 /**
- * Atlas rows, in the order the renderer indexes them. Keep in sync with
- * `actionRows` (rows 0-4) in src/renderer/lite-app.ts.
+ * Source row order for build-bulu-clips.mjs and build-bulu-airborne.mjs.
  */
 const ACTIONS = [
   { id: 'wave', source: '挥爪子-修正版2' },
@@ -698,21 +696,32 @@ async function walkRow(reference) {
 // ---------- 1. the base sheet (idle / walk / sleep / click) ----------
 
 async function buildSheet(reference) {
-  // Sleep / click have no matching animation sources yet, so only those two
-  // rows are carried over. Idle comes from the default pose, walking from its own
-  // stride sheet.
-  const previous = await sharp(sheetOutput).ensureAlpha().raw().toBuffer({ resolveWithObject: true });
-  const previousCell = Math.round(previous.info.width / COLS);
   const composites = [];
+  const idleSheet = await sharp(resolveActionSource(IDLE_SHEET)).ensureAlpha()
+    .raw().toBuffer({ resolveWithObject: true });
+  const cells = gridCells(idleSheet.info.width, idleSheet.info.height, COLS, ROWS);
+  // Padding in the source is uneven. Grid lines cut through the toes on
+  // the first row and the tips of three tails on the last row.
+  cells[0].height = Math.round(idleSheet.info.height * 0.28);
+  for (const cell of cells.slice(12)) {
+    cell.top = Math.round(idleSheet.info.height * 0.71);
+    cell.height = idleSheet.info.height - cell.top;
+  }
+  // Restore the sleeping and pouncing drawings at their original resolution.
+  // The grid drifts vertically. Register on the paws, leaving air above the tail.
   for (let row = 2; row < ROWS; row++) {
     for (let col = 0; col < COLS; col++) {
-      const cell = await sharp(previous.data, { raw: previous.info })
-        .extract({ left: col * previousCell, top: row * previousCell, width: previousCell, height: previousCell })
-        .png().toBuffer();
+      const { data, info } = await sharp(idleSheet.data, { raw: idleSheet.info })
+        .extract(cells[row * COLS + col]).raw().toBuffer({ resolveWithObject: true });
+      keepLargestComponent(data, info.width, info.height);
+      const { left, top, width, height } = visibleBounds(data, info.width, info.height);
+      const pose = await sharp(data, { raw: info }).extract({ left, top, width, height })
+        .resize({ width: row === 2 ? 178 : 180, height: 174, fit: 'inside' })
+        .png().toBuffer({ resolveWithObject: true });
       composites.push({
-        input: await sharp(cell).resize(CELL, CELL, { kernel: sharp.kernel.lanczos3 }).png().toBuffer(),
-        left: col * CELL,
-        top: row * CELL,
+        input: pose.data,
+        left: col * CELL + Math.round((CELL - pose.info.width) / 2),
+        top: row * CELL + CELL - PAD - pose.info.height,
       });
     }
   }
@@ -727,12 +736,7 @@ async function buildSheet(reference) {
     });
   }
 
-  // Idle is a *still* pose: the pet must not move on its own, so all four frames
-  // hold the same art (frame 0 of the default-pose sheet). Only walking — auto-walk
-  // or dragging — plays an animation.
-  const idleSheet = await sharp(resolveActionSource(IDLE_SHEET)).ensureAlpha()
-    .raw().toBuffer({ resolveWithObject: true });
-  const cells = gridCells(idleSheet.info.width, idleSheet.info.height, COLS, ROWS);
+  // The blink pass draws three stages of eyelid closure over these copies.
   const first = cells[0];
   const { data, info: frameInfo } = await sharp(idleSheet.data, { raw: idleSheet.info })
     .extract(first).ensureAlpha().raw().toBuffer({ resolveWithObject: true });

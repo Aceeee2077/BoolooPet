@@ -122,12 +122,12 @@ const context = {
       'pet-affinity': affinityChip,
     })[id],
   },
-  // The atlas is 16 frames wide at 192 px per frame (see scripts/build-bulu-actions.mjs).
-  // `_src` is kept so a test can tell which atlas a frame was drawn from.
   Image: class {
     complete = true;
-    naturalWidth = 512;
-    set src(url) { this._src = url; if (url.includes('bulu-actions')) this.naturalWidth = 16 * 192; }
+    set src(url) {
+      this._src = url;
+      this.naturalWidth = (url.endsWith('bulu.png') ? 4 : url.includes('airborne') ? 8 : 16) * 192;
+    }
   },
   performance: { now: () => clock }, Date: FakeDate,
   requestAnimationFrame(callback) { framesRequested++; frame = callback; },
@@ -153,23 +153,24 @@ vm.runInContext(readFileSync(join(process.cwd(), 'dist/renderer/lite-app.js'), '
 await new Promise(resolve => setImmediate(resolve));
 
 // The first drawn frame is the resting state: it comes from the base sheet's idle
-// row (cell 128 px in this harness, row 0) and is a still pose.
+// row (192 px cells, row 0) and is a still pose.
 frame(clock += 16);
-assert.ok(drawHistory.some(args => args[3] === 128 && args[2] === 0),
+assert.ok(drawHistory.some(args => args[3] === 192 && args[2] === 0),
   'the idle state should draw the base sheet idle row');
 
 // The resting pose blinks: the sheet's fourth idle cell is the closed-eye frame
 // scripts/build-bulu-blink.mjs bakes in, and it has to appear every few seconds
 // without turning the pet into a metronome.
 drawHistory.length = 0;
-for (let i = 0; i < 240; i++) frame(clock += 50);
+for (let i = 0; i < 750; i++) frame(clock += 16);
 const idleFrames = drawHistory.filter(args => args[2] === 0);
-const blinkFrames = idleFrames.filter(args => args[1] === 3 * 128);
+const blinkFrames = idleFrames.filter(args => args[1] === 3 * 192);
 assert.ok(blinkFrames.length > 0, 'the resting pet should blink every few seconds');
 assert.ok(blinkFrames.length < idleFrames.length / 4,
   `blinking must stay occasional, got ${blinkFrames.length}/${idleFrames.length} frames`);
-assert.ok(idleFrames.every(args => args[1] === 0 || args[1] === 3 * 128),
-  'the idle row only contains the open pose and the baked blink pose');
+for (const column of [1, 2]) {
+  assert.ok(idleFrames.some(args => args[1] === column * 192), 'a blink has intermediate eyelids');
+}
 
 // A frame is only asked for while something is actually moving. The loop re-armed
 // itself unconditionally before this, which repainted the canvas 60 times a second
@@ -277,6 +278,7 @@ frame(clock += 800);
 assert.equal(speech.textContent, '摸够了吗…爪子都麻了', 'holding the pet should make it complain');
 assert.equal(browser.__boolooLiteState().action, 'scratch', 'the hold reaction is the fifth pose row');
 windowEvents.get('mouseup')();
+assert.equal(browser.__boolooLiteState().action, 'scratch', 'release must not cancel a hold with a tap');
 frame(clock += 2600);
 
 // Stroking the back is a different gesture from stroking the head: the pet
@@ -318,7 +320,11 @@ assert.equal(moves.length, moveCount, 'disabled reminders should not move the pe
 speech.hidden = true;
 frame(clock += 91_000);
 assert.equal(dream.hidden, true, 'dream should wait until the pet settles to sleep');
+assert.deepEqual(lastDraw.slice(1, 3), [0, 384], 'sleep starts with open eyes');
+frame(clock += 150);
+assert.equal(lastDraw[1], 192, 'sleeping eyes start to close');
 frame(clock += 1300);
+assert.equal(lastDraw[1], 576, 'stay asleep instead of looping through open eyes');
 assert.equal(dream.hidden, false, 'sleeping pet should display a dream bubble');
 assert.ok(dream.textContent, 'dream bubble should contain an icon');
 canvasEvents.get('mousedown')({ button: 0, offsetX: 120, offsetY: 175, screenX: 100, screenY: 100 });
@@ -350,15 +356,15 @@ actionReceived('wave');
 frame(clock += 100);
 assert.equal(lastDraw[3], 192, 'Bulu actions should use the dedicated action cell size');
 frame(clock += 600);
-// 700 ms into a 2100 ms clip lands on frame 5 of the 16-frame animation.
-assert.equal(lastDraw[1], 5 * 192, 'wave should advance through its frames');
+// Each action loads its own sheet. Wave is already on its second row.
+assert.match(lastDraw[0]._src, /bulu-wave/);
+assert.deepEqual(lastDraw.slice(1,3), [192, 192], 'wave advances to frame 17');
 actionReceived('groom');
 frame(clock += 1100);
-assert.equal(lastDraw[2], 1 * 192, 'groom should use its own action row');
-// The fifth action (scratch) lives on the last row of the atlas.
+assert.match(lastDraw[0]._src, /bulu-groom/);
 actionReceived('scratch');
 frame(clock += 1100);
-assert.equal(lastDraw[2], 4 * 192, 'scratch should use the fifth pose row');
+assert.match(lastDraw[0]._src, /bulu-scratch/);
 actionReceived('unknown');
 assert.equal(browser.__boolooLiteState().action, 'scratch', 'unknown actions should be ignored');
 frame(clock += 2600);
@@ -368,7 +374,9 @@ canvasEvents.get('mousedown')({ button: 0, offsetX: 120, offsetY: 175, screenX: 
 canvasEvents.get('mousemove')({ offsetX: 140, offsetY: 175, screenX: 126, screenY: 100, buttons: 1 });
 transforms.length = 0;
 frame(clock += 125);
-assert.equal(lastDraw[2], 128, 'dragging should use the walking sprite row');
+assert.match(lastDraw[0]._src, /bulu-airborne/, 'carried cats should brace instead of walking');
+frame(clock += 110);
+assert.deepEqual(lastDraw.slice(1,3), [0, 0]);
 assert.equal(transforms.some(([x]) => x < 0), true, 'dragging right should mirror the left-facing walking art');
 canvasEvents.get('mousemove')({ offsetX: 110, offsetY: 175, screenX: 96, screenY: 100, buttons: 1 });
 transforms.length = 0;
@@ -727,17 +735,34 @@ assert.ok(afterOneFrame > launched, 'a throw moves the window with no mouse held
 const thrownXs = moves.slice(beforeThrow).map(([x]) => x);
 assert.ok(thrownXs.some(x => x > 100), `the pet travels after the release (${thrownXs.join(',')})`);
 assert.ok(thrownXs.every(x => x >= -100 && x <= 1720), 'and never leaves the work area');
-// In the air it plays its own strip — a four-frame flail, not the walking row, which
-// is what stops a thrown pet from looking like it is taking a stroll in mid-air.
-assert.ok(lastDraw[0]._src?.includes('bulu-airborne'), `a flying pet draws the airborne strip, got ${lastDraw[0]._src}`);
-assert.equal(lastDraw[2], 0, 'whose single row starts at y=0');
-assert.ok(lastDraw[1] % 128 === 0 && lastDraw[1] < 128 * 4, `and one of its four frames, got x=${lastDraw[1]}`);
+assert.match(lastDraw[0]._src, /bulu-airborne/);
+assert.deepEqual(lastDraw.slice(1,3), [192, 0], 'launch starts from the held pose even late in the session');
+const turnStart = drawHistory.length;
+throwFrames(15);
+assert.equal(lastDraw[2], 192, 'the glide follows the one-shot launch');
+const glide = lastDraw.slice(1,3);
+throwFrames(10);
+assert.notDeepEqual(lastDraw.slice(1,3), glide, 'the tail continues to move');
 
 // The flight ends by itself — no timer, the friction runs out.
-throwFrames(400);
+for (let i = 0; i < 400; i++) {
+  const last = moves.length;
+  throwFrames(1);
+  if (last === moves.length) break;
+}
+assert.match(lastDraw[0]._src, /bulu-airborne/, 'recover on the paws before sitting');
+assert.ok(drawHistory.slice(turnStart).some(draw => draw[2] === 4*192),
+  'a strong horizontal collision turns through the tucked pose');
+throwFrames(10);
+assert.equal(lastDraw[1], 0, 'front paws planted');
+throwFrames(4);
+assert.match(lastDraw[0]._src, /bulu-airborne/);
+assert.equal(lastDraw[2], 3 * 192, 'stand up through the recovery poses');
+assert.ok(lastDraw[8] < 132, 'sit up from the crouch');
 const settledAt = moves.length;
 throwFrames(30);
 assert.equal(moves.length, settledAt, 'the flight has to come to rest on its own');
+assert.match(lastDraw[0]._src, /bulu\.png/, 'return to rest after landing');
 assert.ok(moves.slice(beforeThrow).length > 20, 'and it was a real flight, not one hop');
 
 // A slow drag is a placement: the pet stays where it was dropped.
@@ -802,5 +827,23 @@ throwDown(400, 400);
 throwFrames(6);
 assert.equal(moves.length, caughtAt, 'grabbing a flying pet stops it');
 windowEvents.get('mouseup')();
+
+// A launch may be waiting on either native query. Even a short catch that
+// was already released when the answer arrived invalidates the old flight.
+const originalBounds = api.flightBounds;
+let answer;
+api.flightBounds = () => new Promise(resolve => { answer = resolve; });
+throwDown(400, 400);
+clock += 15; throwMove(450, 410);
+clock += 15; throwMove(510, 420, 0);
+await tick();
+throwDown(510, 420);
+windowEvents.get('mouseup')();
+answer(await originalBounds());
+await tick();
+throwFrames(10);
+assert.equal(moves.length, caughtAt, 'a late bounds reply cannot launch an old gesture');
+api.flightBounds = originalBounds;
+assert.ok(!browser.__petError, browser.__petError);
 
 console.log('Thrown pet: launch, bounce off the work area, friction stop, catch: passed');

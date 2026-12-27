@@ -49,29 +49,23 @@ fn config_bool(window: &WebviewWindow, key: &str, fallback: bool) -> bool {
         .unwrap_or(fallback)
 }
 
-/// Keep the window fully inside its allowed area, so the pet can never be walked or
-/// dragged off-screen. By default that area is the current monitor's work area (the
-/// taskbar is respected); with "cross monitors" enabled it becomes the bounding box
-/// of every monitor instead.
-///
-/// With "snap to edges" on, only the pet's *visible* box has to stay inside, which is
-/// what lets it come to rest flush against a screen edge with its transparent padding
-/// hanging past it.
+/// Use the same visible box when walking, dragging and flying. Otherwise the
+/// first step after landing at an edge pushes the cat inward by its padding.
+/// Edge snapping is a separate opt-in applied only to drag gestures.
 fn clamp_to_monitor(window: &WebviewWindow, x: i32, y: i32, visual: Option<VisualBounds>) -> (i32, i32) {
-    let stay_on_one = config_bool(window, "stayOnOneDisplay", true);
-    let visual = if config_bool(window, "snapToEdge", false) { visual } else { None };
-    clamp_to(window, x, y, !stay_on_one, visual)
+    let Some(limits) = flight_limits(window, visual) else { return (x, y) };
+    clamp_to_limits(x, y, limits)
 }
 
-/// The clamp the throw uses, matching a drag with the magnet switched *off*.
-///
-/// A flick is not a placement: it has to fly, bounce and settle exactly the same way
-/// whether or not "snap to edges" is on, so the flight's own geometry stays out of the
-/// setting's reach. The bounds the renderer bounces off come from
-/// `window_flight_bounds`, which is what actually shapes the trajectory.
-fn clamp_whole_window(window: &WebviewWindow, x: i32, y: i32) -> (i32, i32) {
+/// Launch and every subsequent move must agree on the same collision box.
+/// Clamping the transparent window instead made the cat pause before a bounce
+/// while the simulated position travelled through the padding and back.
+/// Absolute moves without a silhouette (e.g. reminders) keep the full window inside.
+fn flight_limits(window: &WebviewWindow, visual: Option<VisualBounds>) -> Option<(i32, i32, i32, i32)> {
     let all_monitors = !config_bool(window, "stayOnOneDisplay", true);
-    clamp_to(window, x, y, all_monitors, None)
+    let area = bounds(window, all_monitors)?;
+    let size = window.outer_size().ok()?;
+    Some(position_limits(area, physical_visual(window, visual, size)))
 }
 
 /// Bounding rectangle the pet must stay inside: either its current monitor's work
@@ -103,12 +97,17 @@ fn bounds(window: &WebviewWindow, all_monitors: bool) -> Option<(i32, i32, i32, 
     Some((min_x, min_y, max_x - min_x, max_y - min_y))
 }
 
-fn physical_visual(window: &WebviewWindow, visual: Option<VisualBounds>) -> Option<(i32, i32, i32, i32)> {
-    let visual = visual?;
-    let scale = window.scale_factor().ok()?;
-    let size = window.outer_size().ok()?;
-    if ![visual.x, visual.y, visual.w, visual.h].iter().all(|n| n.is_finite())
-        || visual.w < 1.0 || visual.h < 1.0
+fn physical_visual(
+    window: &WebviewWindow, visual: Option<VisualBounds>, size: tauri::PhysicalSize<u32>,
+) -> (i32, i32, i32, i32) {
+    visual
+        .and_then(|rect| scaled_visual(rect, window.scale_factor().ok()?, size.width, size.height))
+        .unwrap_or((0, 0, size.width as i32, size.height as i32))
+}
+
+fn scaled_visual(visual: VisualBounds, scale: f64, width: u32, height: u32) -> Option<(i32, i32, i32, i32)> {
+    if ![visual.x, visual.y, visual.w, visual.h, scale].iter().all(|n| n.is_finite())
+        || visual.w < 1.0 || visual.h < 1.0 || scale <= 0.0
     {
         return None;
     }
@@ -117,7 +116,7 @@ fn physical_visual(window: &WebviewWindow, visual: Option<VisualBounds>) -> Opti
     let x1 = ((visual.x + visual.w) * scale).ceil() as i32;
     let y1 = ((visual.y + visual.h) * scale).ceil() as i32;
     // A bad renderer rectangle must never let the entire window disappear.
-    if x0 < 0 || y0 < 0 || x1 > size.width as i32 || y1 > size.height as i32 {
+    if x0 < 0 || y0 < 0 || x1 > width as i32 || y1 > height as i32 {
         return None;
     }
     Some((x0, y0, x1, y1))
@@ -127,7 +126,7 @@ fn physical_visual(window: &WebviewWindow, visual: Option<VisualBounds>) -> Opti
 /// `(min_x, min_y, max_x, max_y)`.
 ///
 /// One function serves both jobs so a drag and a throw can never disagree about
-/// where the edge is: `clamp_position` squashes a position into the range, and
+/// where the edge is: `clamp_to_limits` squashes a position into the range, and
 /// `window_flight_bounds` hands the same four numbers to the renderer, which
 /// bounces a thrown pet off them.
 fn position_limits(area: (i32, i32, i32, i32), visible: (i32, i32, i32, i32)) -> (i32, i32, i32, i32) {
@@ -141,7 +140,11 @@ fn position_limits(area: (i32, i32, i32, i32), visible: (i32, i32, i32, i32)) ->
 }
 
 fn clamp_position(x: i32, y: i32, area: (i32, i32, i32, i32), visible: (i32, i32, i32, i32)) -> (i32, i32) {
-    let (min_x, min_y, max_x, max_y) = position_limits(area, visible);
+    clamp_to_limits(x, y, position_limits(area, visible))
+}
+
+fn clamp_to_limits(x: i32, y: i32, limits: (i32, i32, i32, i32)) -> (i32, i32) {
+    let (min_x, min_y, max_x, max_y) = limits;
     (x.clamp(min_x, max_x), y.clamp(min_y, max_y))
 }
 
@@ -197,8 +200,7 @@ fn snap_target(window: &WebviewWindow, visual: Option<VisualBounds>, x: i32, y: 
         area.size.width as i32,
         area.size.height as i32,
     );
-    let visible = physical_visual(window, visual)
-        .unwrap_or((0, 0, size.width as i32, size.height as i32));
+    let visible = physical_visual(window, visual, size);
     Some(snap_position(x, y, position_limits(area, visible), snap_threshold(window)))
 }
 
@@ -212,7 +214,7 @@ fn snap_if_enabled(window: &WebviewWindow, visual: Option<VisualBounds>, x: i32,
 
 #[cfg(test)]
 mod edge_tests {
-    use super::{clamp_position, position_limits, snap_position};
+    use super::{clamp_position, clamp_to_limits, position_limits, scaled_visual, snap_position, VisualBounds};
 
     /// The edge magnet: inside the reach of a side the pet is pulled flush, outside
     /// it nothing moves, and the two axes are decided independently of each other.
@@ -254,7 +256,7 @@ mod edge_tests {
     }
 
     #[test]
-    fn whole_window_bounds_remain_available_when_snapping_is_off() {
+    fn whole_window_bounds_remain_available_for_moves_without_a_visual_box() {
         let area = (0, 0, 1920, 1040);
         let window = (0, 0, 300, 300);
         assert_eq!(clamp_position(-100, 1000, area, window), (0, 740));
@@ -274,18 +276,31 @@ mod edge_tests {
         assert!(min_x <= max_x && min_y <= max_y);
         assert_eq!((min_x, min_y), (0, 0));
     }
-}
 
-fn clamp_to(window: &WebviewWindow, x: i32, y: i32, all_monitors: bool, visual: Option<VisualBounds>) -> (i32, i32) {
-    let Ok(size) = window.outer_size() else {
-        return (x, y);
-    };
-    let Some((bx, by, bw, bh)) = bounds(window, all_monitors) else {
-        return (x, y);
-    };
-    let visible = physical_visual(window, visual)
-        .unwrap_or((0, 0, size.width as i32, size.height as i32));
-    clamp_position(x, y, (bx, by, bw, bh), visible)
+    #[test]
+    fn flight_reaches_all_four_edges_on_a_scaled_secondary_display() {
+        let rect = VisualBounds { x: 84.0, y: 161.0, w: 132.0, h: 132.0 };
+        let visible = scaled_visual(rect, 1.5, 450, 450).unwrap();
+        assert_eq!(visible, (126, 241, 324, 440));
+        let limits = position_limits((-1920, 0, 1920, 1040), visible);
+        assert_eq!(limits, (-2046, -241, -324, 600));
+        // Travelling inside transparent padding must still move the window.
+        for offset in [0, 1, 10, 50, 100] {
+            let xy = (-2046 + offset, -241 + offset);
+            assert_eq!(clamp_to_limits(xy.0, xy.1, limits), xy);
+        }
+        assert_eq!(clamp_to_limits(-2100, -242, limits), (-2046, -241));
+        assert_eq!(clamp_to_limits(-323, 601, limits), (-324, 600));
+    }
+
+    #[test]
+    fn rejects_out_of_window_or_invalid_flight_rects() {
+        let rect = VisualBounds { x: 84.0, y: 161.0, w: 132.0, h: 132.0 };
+        assert_eq!(scaled_visual(rect, 1.25, 375, 375), Some((105, 201, 270, 367)));
+        assert_eq!(scaled_visual(rect, 1.25, 375, 366), None);
+        assert_eq!(scaled_visual(VisualBounds { x: -0.1, ..rect }, 1.25, 375, 375), None);
+        assert_eq!(scaled_visual(rect, f64::NAN, 375, 375), None);
+    }
 }
 
 /// How much room the pet's visible box has before it touches the work-area sides.
@@ -304,8 +319,7 @@ pub fn window_edge_gaps(window: WebviewWindow, visual: Option<VisualBounds>) -> 
         return json!({ "left": 0, "right": 0, "bottom": 0, "workWidth": 0, "workHeight": 0 });
     };
     let scale = window.scale_factor().unwrap_or(1.0);
-    let visible = physical_visual(&window, visual)
-        .unwrap_or((0, 0, size.width as i32, size.height as i32));
+    let visible = physical_visual(&window, visual, size);
     // Follow the pet onto whichever display it currently sits on.
     let area = window
         .current_monitor()
@@ -348,16 +362,9 @@ pub fn window_edge_gaps(window: WebviewWindow, visual: Option<VisualBounds>) -> 
 /// So this is one call per throw — see `window_edge_gaps` for the walking case.
 #[tauri::command]
 pub fn window_flight_bounds(window: WebviewWindow, visual: Option<VisualBounds>) -> Value {
-    let unavailable = json!({ "ok": false, "minX": 0, "minY": 0, "maxX": 0, "maxY": 0 });
-    let Ok(size) = window.outer_size() else { return unavailable };
-    // Deliberately the same area a drag is clamped to, "cross monitors" included:
-    // a throw must not be able to land the pet somewhere the user could not have
-    // dragged it to.
-    let all_monitors = !config_bool(&window, "stayOnOneDisplay", true);
-    let Some(area) = bounds(&window, all_monitors) else { return unavailable };
-    let visible = physical_visual(&window, visual)
-        .unwrap_or((0, 0, size.width as i32, size.height as i32));
-    let (min_x, min_y, max_x, max_y) = position_limits(area, visible);
+    let Some((min_x, min_y, max_x, max_y)) = flight_limits(&window, visual) else {
+        return json!({ "ok": false, "minX": 0, "minY": 0, "maxX": 0, "maxY": 0 });
+    };
     json!({ "ok": true, "minX": min_x, "minY": min_y, "maxX": max_x, "maxY": max_y })
 }
 
@@ -459,8 +466,8 @@ pub fn window_move(window: WebviewWindow, dx: i32, dy: i32, visual_bounds: Optio
 }
 
 #[tauri::command]
-pub fn window_move_to(window: WebviewWindow, x: i32, y: i32) -> Result<(), String> {
-    let (x, y) = clamp_whole_window(&window, x, y);
+pub fn window_move_to(window: WebviewWindow, x: i32, y: i32, visual: Option<VisualBounds>) -> Result<(), String> {
+    let (x, y) = clamp_to_monitor(&window, x, y, visual);
     window
         .set_position(PhysicalPosition::new(x, y))
         .map_err(|e| e.to_string())
@@ -492,8 +499,7 @@ pub fn window_center_target(window: WebviewWindow, visual_bounds: Option<VisualB
     let Some(monitor) = monitor else { return window_position(window); };
     let size = window.outer_size().map_err(|e| e.to_string())?;
     let area = monitor.work_area();
-    let visual = physical_visual(&window, visual_bounds)
-        .unwrap_or((0, 0, size.width as i32, size.height as i32));
+    let visual = physical_visual(&window, visual_bounds, size);
     Ok(centered_visual_position((area.position.x, area.position.y,
         area.size.width as i32, area.size.height as i32), visual))
 }

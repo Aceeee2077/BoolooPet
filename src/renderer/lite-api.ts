@@ -23,20 +23,35 @@
     return () => { closed = true; stop?.(); };
   }
 
-  let moveTimer: number | null = null;
+  let moveFrame: number | null = null;
   function autoMoveStop() {
-    if (moveTimer !== null) window.clearInterval(moveTimer);
-    moveTimer = null;
+    if (moveFrame !== null) window.cancelAnimationFrame(moveFrame);
+    moveFrame = null;
   }
   function autoMoveStart(direction: number, speed: number) {
     autoMoveStop();
     let previous = performance.now();
-    moveTimer = window.setInterval(() => {
-      const now = performance.now();
-      const dt = Math.min((now - previous) / 1000, 0.05);
+    let remainder = 0;
+    let moving = false;
+    const step = (now: number) => {
+      moveFrame = window.requestAnimationFrame(step);
+      // Let one relative move finish before asking Rust to read the position
+      // again. The next frame includes the time spent waiting, capped after stalls.
+      if (moving || now <= previous) return;
+      const dt = Math.min(now - previous, 50) / 1000;
       previous = now;
-      send('window_move', { dx: Math.round(direction * speed * dt), dy: 0, visualBounds: bounds() });
-    }, 16);
+      // The gait uses CSS px/s but native positions use whole physical pixels.
+      // Keep the fraction, or a slow walk rounds down to zero on every frame.
+      const distance = remainder + speed * dt * (window.devicePixelRatio || 1);
+      const pixels = Math.round(distance);
+      remainder = distance - pixels;
+      if (!pixels) return;
+      moving = true;
+      void call<void>('window_move', { dx: direction * pixels, dy: 0, visualBounds: bounds() })
+        .catch(error => console.error('[lite-api] window_move:', error))
+        .finally(() => { moving = false; });
+    };
+    moveFrame = window.requestAnimationFrame(step);
   }
 
   /**
@@ -152,7 +167,8 @@
     // the drop is not allowed to dock the pet to the screen edge first.
     dragEnd: (visualBounds?: PetBox, dock = true) => send('drag_end', { visualBounds: visualBounds ?? bounds(), dock }),
     getWindowPosition: () => call<[number, number]>('window_position'),
-    moveWindowTo: (x: number, y: number) => call<void>('window_move_to', { x: Math.round(x), y: Math.round(y) }),
+    moveWindowTo: (x: number, y: number, visualBounds?: PetBox) =>
+      call<void>('window_move_to', { x: Math.round(x), y: Math.round(y), visual: visualBounds ?? null }),
     getWindowCenterTarget: (visualBounds?: PetBox) => call<[number, number]>('window_center_target', { visualBounds: visualBounds ?? bounds() }),
     autoMoveStart,
     autoMoveStop,

@@ -32,8 +32,9 @@ for (const file of readdirSync(join(ROOT, 'dist', 'renderer'))) {
 }
 mkdirSync(join(ROOT, 'dist', 'assets', 'animated-pets'), { recursive: true });
 // Bulu is the only built-in character; every other look is an imported picture.
-// `bulu-airborne.png` is the thrown pose set (see scripts/build-bulu-airborne.mjs).
-for (const file of ['bulu.png', 'bulu-actions.webp', 'bulu-airborne.png']) {
+// Ship only finished clips. The action key drawings are build inputs.
+const clips = ['walk', 'airborne', 'wave', 'groom', 'stretch', 'yawn', 'scratch'];
+for (const file of ['bulu.png', ...clips.map(name => 'bulu-' + name + '.webp')]) {
   cpSync(join(ROOT, 'src', 'assets', 'animated-pets', file), join(ROOT, 'dist', 'assets', 'animated-pets', file));
 }
 

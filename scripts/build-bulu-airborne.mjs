@@ -1,237 +1,97 @@
-#!/usr/bin/env node
-// ============================================================================
-// Bulu's airborne wriggle — the pose set the pet plays while it is flying.
-//
-// A thrown pet used to replay the *walk* row (row 1 of bulu.png) at double speed,
-// which read as "walking in mid-air". This script builds a separate, four-frame
-// strip for it, so the walking animation and its sheet are not touched at all:
-// `bulu.png` is only ever *read* here.
-//
-// Nothing is drawn by hand. Each frame is one of the walking poses, rotated about
-// the pet's feet, lightly squashed and drawn in a scrambled order, which is what
-// makes it read as limbs flailing rather than as a stride. The live lean the
-// renderer adds on top (from the flight's horizontal speed) then points the whole
-// wobble in the direction of travel.
-//
-//   npm run bulu-airborne        (also part of npm run bulu-art)
-//
-// Output: src/assets/animated-pets/bulu-airborne.png — 4 x 1 cells of 192 px,
-// exactly the cell size the other Bulu atlases use.
-// ============================================================================
-import { createRequire } from 'node:module';
-import { statSync } from 'node:fs';
-import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+// Bulu crouches, reaches out and floats. The first eight poses are reversible
+// (release / catch), then a sixteen-frame glide, landing and rebound turn.
+import { sheet, pose, between, writeClip } from './bulu-motion.mjs';
+import { matchAction } from './bulu-palette.mjs';
 
-const require = createRequire(import.meta.url);
-const sharp = require('sharp');
+const base = await sheet('bulu.png');
+// Landmarks in the original pounce drawing: ears, eye, muzzle,
+// ruff, spine, belly, rump, forepaws, hocks and tail root / middle / tip.
+const reach = {
+  pixels: base(3, 2),
+  from: [[21,86],[56,83],[36,119],[22,130],[56,145],[103,84],[96,148],[130,105],
+    [16,175],[39,175],[74,148],[128,137],[161,130],[125,83],[146,67],[174,61]],
+};
 
-const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const sourcePath = path.join(root, 'src', 'assets', 'animated-pets', 'bulu.png');
-const outputPath = path.join(root, 'src', 'assets', 'animated-pets', 'bulu-airborne.png');
-
-const CELL = 192;
-const COLS = 4;
-const ROWS = 4;
-/** Where the poses come from: row 1 is the walk cycle, and it stays untouched. */
-const WALK_ROW = 1;
-
-/**
- * The four airborne frames.
- *
- * `from` picks a walking pose out of order (0 → 2 → 1 → 3) so the legs do not read
- * as a stride, `angle` leans it about the feet and alternates around zero so the
- * loop wobbles rather than spins, and `dy` lifts it a few pixels — the pet is
- * airborne, not standing on the sheet.
- */
-const FRAMES = [
-  { from: 0, lean: -1, dy: -4 },
-  { from: 2, lean: -1 / 3, dy: 0 },
-  { from: 1, lean: 1 / 3, dy: 0 },
-  { from: 3, lean: 1, dy: -4 },
-];
-
-/**
- * The one scale the whole loop is drawn at, fixed rather than searched.
- *
- * Bulu's poses fill their cell edge to edge, so a rotation would slice the head
- * unless the pose is pulled in first — and the loop has to share *one* scale, because
- * a per-frame fit came out as 0.97 / 0.97 / 0.99 / 0.90 and a pet that changes size
- * by 9% between frames reads as pumping rather than flailing. With the scale fixed,
- * the script instead searches the *angle* it can get away with (below), and the
- * renderer draws the strip 1/0.91 larger (`AIRBORNE_DRAW_SCALE`) so the pet stays
- * the same size on screen. The two numbers are checked against each other by the
- * test suite; change one and the other has to follow.
- */
-const FIT_SCALE = 0.91;
-
-/** Largest lean the strip is allowed to use, tried first, in degrees. */
-const MAX_LEAN = 8;
-/** Smallest lean worth building with — below this the wobble is invisible. */
-const MIN_LEAN = 4;
-
-/** Copy one cell out of a sheet row (rows are `COLS * CELL` wide). */
-function readCell(data, sheetWidth, column, row) {
-  const cell = Buffer.alloc(CELL * CELL * 4);
-  for (let y = 0; y < CELL; y++) {
-    const from = (((row * CELL + y) * sheetWidth) + column * CELL) * 4;
-    data.copy(cell, y * CELL * 4, from, from + CELL * 4);
-  }
-  return cell;
+function glide(phase) {
+  // Shoulders lead the paws. The head stays quiet while the tip of the tail
+  // follows the hips a quarter cycle later.
+  const a = Math.sin(phase), b = Math.cos(phase), tuck = (1-b)/2;
+  return {
+    ...reach,
+    to: [[25,62+a],[60,59+a],[40,95+a],[26,106+a],[60,122+a],
+      [100,72-2*a],[94,135-2*a],[129,102-3*a],
+      [17+12*tuck,142+5*a],[40+11*tuck,148+5*a],[73,127+2*a],
+      [130-4*tuck,131-3*a],[158-7*tuck,130-5*a],
+      [125,80-3*a],[148,65-5*a+4*b],[173,57-5*a+12*b]],
+  };
 }
 
-/**
- * Bilinear sample of one RGBA cell, in premultiplied space.
- *
- * Premultiplying matters at the silhouette: sampling straight RGBA would pull the
- * transparent neighbours' black into the edge and leave a dark rim around a rotated
- * pose that was never in the original art.
- */
-function sample(cell, x, y) {
-  if (x < 0 || y < 0 || x > CELL - 1 || y > CELL - 1) return [0, 0, 0, 0];
-  const x0 = Math.floor(x), y0 = Math.floor(y);
-  const fx = x - x0, fy = y - y0;
-  let r = 0, g = 0, b = 0, a = 0;
-  for (const [sx, sy, weight] of [
-    [x0, y0, (1 - fx) * (1 - fy)], [x0 + 1, y0, fx * (1 - fy)],
-    [x0, y0 + 1, (1 - fx) * fy], [x0 + 1, y0 + 1, fx * fy],
-  ]) {
-    if (weight <= 0) continue;
-    const px = Math.min(CELL - 1, Math.max(0, sx));
-    const py = Math.min(CELL - 1, Math.max(0, sy));
-    const i = (py * CELL + px) * 4;
-    const alpha = cell[i + 3] / 255;
-    r += cell[i] * alpha * weight;
-    g += cell[i + 1] * alpha * weight;
-    b += cell[i + 2] * alpha * weight;
-    a += alpha * weight;
-  }
-  if (a <= 0.0001) return [0, 0, 0, 0];
-  return [r / a, g / a, b / a, a * 255];
+const frames = [];
+const braced = [[27,84],[62,81],[42,117],[28,128],[61,143],[104,94],[95,155],[126,117],
+  [33,174],[57,174],[83,148],[121,155],[144,161],[127,100],[151,83],[164,54]];
+for (let i = 0; i < 8; i++) {
+  const to = glide(0).to.map(([x,y], joint) => {
+    const [bx,by] = braced[joint];
+    // The back paws push off last.
+    const t = (i / 8) ** (joint === 11 || joint === 12 ? 1.6 : 1);
+    return [bx + (x-bx)*t, by + (y-by)*t];
+  });
+  frames.push(pose([{ ...reach, to }]));
 }
+for (let i = 0; i < 16; i++) frames.push(pose([glide(i * Math.PI / 8)]));
 
-/**
- * Rotate a cell about the pet's feet and drop it onto an empty one.
- *
- * The pivot is the bottom centre — a thrown cat pivots near its base, not around a
- * point floating in its middle — which also keeps the head's swing (about 26 px at
- * 10°) well inside the cell.
- */
-function airborneFrame(source, { angle, scale, dy }) {
-  const out = Buffer.alloc(CELL * CELL * 4);
-  const rad = (angle * Math.PI) / 180;
-  const cos = Math.cos(rad), sin = Math.sin(rad);
-  const pivotX = CELL / 2, pivotY = CELL;
-  for (let y = 0; y < CELL; y++) {
-    for (let x = 0; x < CELL; x++) {
-      // Inverse map: undo the lift, the rotation and the squash, in that order.
-      const ox = x + 0.5 - pivotX;
-      const oy = y + 0.5 - pivotY - dy;
-      const sx = (ox * cos + oy * sin) / scale + pivotX - 0.5;
-      const sy = (-ox * sin + oy * cos) / scale + pivotY - 0.5;
-      const [r, g, b, a] = sample(source, sx, sy);
-      const i = (y * CELL + x) * 4;
-      out[i] = Math.round(r);
-      out[i + 1] = Math.round(g);
-      out[i + 2] = Math.round(b);
-      out[i + 3] = Math.round(a);
-    }
-  }
-  return out;
+// Fourth row: take the weight on the front paws, gather the hind legs
+// and turn towards the viewer. The tail stays on the same side throughout.
+const bow = (await sheet('bulu-actions.webp'))(2, 1);
+const seated = base(0, 0);
+const front = Buffer.alloc(seated.length);
+for (let y = 0; y < 192; y++) for (let x = 0; x < 192; x++) {
+  const i = (y*192+x)*4;
+  seated.copy(front, (y*192+191-x)*4, i, i+4);
 }
-
-/** Opaque bounding box of a cell, or null when nothing is drawn. */
-function opaqueBox(cell) {
-  let minX = CELL, minY = CELL, maxX = -1, maxY = -1;
-  for (let y = 0; y < CELL; y++) {
-    for (let x = 0; x < CELL; x++) {
-      if (cell[(y * CELL + x) * 4 + 3] <= 16) continue;
-      if (x < minX) minX = x;
-      if (y < minY) minY = y;
-      if (x > maxX) maxX = x;
-      if (y > maxY) maxY = y;
-    }
-  }
-  return maxX < 0 ? null : { minX, minY, maxX, maxY };
-}
-
-/** How many pixels survived the rotation — a pose that lost its body fails here. */
-function opaqueCount(cell) {
-  let count = 0;
-  for (let i = 3; i < cell.length; i += 4) if (cell[i] > 16) count++;
-  return count;
-}
-
-/** Whether a rotated pose keeps a pixel of margin inside its cell. */
-function fits(cell) {
-  const box = opaqueBox(cell);
-  if (!box) return false;
-  return box.minX > 0 && box.minY > 0 && box.maxX < CELL - 1 && box.maxY < CELL - 1;
-}
-
-const sheet = await sharp(sourcePath).ensureAlpha().raw().toBuffer({ resolveWithObject: true });
-if (sheet.info.width !== CELL * COLS || sheet.info.height !== CELL * ROWS) {
-  throw new Error(`bulu.png is ${sheet.info.width}x${sheet.info.height}, expected ${CELL * COLS}x${CELL * ROWS}`);
-}
-
-const strip = Buffer.alloc(CELL * COLS * CELL * 4);
-const sources = FRAMES.map(frame => readCell(sheet.data, CELL * COLS, frame.from, WALK_ROW));
-// With the scale fixed, walk the lean down until all four poses fit inside their
-// cells. The loop keeps one lean for all frames, so the wobble stays symmetric.
-let lean = 0;
-let cells = [];
-for (lean = MAX_LEAN; lean >= MIN_LEAN; lean -= 0.5) {
-  cells = FRAMES.map((frame, index) => airborneFrame(sources[index], {
-    angle: frame.lean * lean, scale: FIT_SCALE, dy: frame.dy,
-  }));
-  if (cells.every(fits)) break;
-}
-if (!cells.every(fits)) {
-  throw new Error(`cannot fit a ${MAX_LEAN}° lean into a ${CELL}px cell at scale ${FIT_SCALE} — ` +
-    'lower FIT_SCALE (and AIRBORNE_DRAW_SCALE in src/renderer/lite-app.ts with it)');
-}
-
-const report = cells.map((cell, index) => {
-  const opaque = opaqueCount(cell);
-  if (opaque < 3000) throw new Error(`airborne frame ${index} kept only ${opaque} pixels — the rotation is wrong`);
-  for (let y = 0; y < CELL; y++) {
-    cell.copy(strip, ((y * CELL * COLS) + index * CELL) * 4, y * CELL * 4, (y + 1) * CELL * 4);
-  }
-  const box = opaqueBox(cell);
-  const angle = (FRAMES[index].lean * lean).toFixed(1);
-  return `#${index} ← walk${FRAMES[index].from} ${FRAMES[index].lean > 0 ? '+' : ''}${angle}° ` +
-    `bbox ${box.minX},${box.minY}..${box.maxX},${box.maxY}，${opaque} px 不透明`;
+// Ears, eyes, nose, chin, forefeet, hind foot, back, rump and plume.
+const contact = {
+  pixels: frames[0],
+  from: [[27,84],[62,81],[26,117],[42,117],[28,128],[51,140],[33,174],[57,174],[144,161],[104,94],[126,117],[164,54]],
+};
+contact.to = contact.from;
+const crouch = {
+  pixels: base(3,0),
+  from: [[24,85],[58,85],[22,122],[38,122],[22,132],[50,148],[34,172],[62,174],[119,170],[103,91],[130,118],[167,56]],
+  to: [[34,87],[75,86],[33,124],[54,123],[36,134],[63,149],[44,172],[75,174],[130,170],[107,88],[137,116],[164,70]],
+};
+const turn = {
+  from: [[66,69],[132,70],[79,110],[109,111],[93,121],[96,143],[61,179],[93,179],[143,171],[114,52],[148,106],[161,153]],
+  to: [[43,64],[111,65],[56,105],[86,106],[70,116],[74,138],[54,174],[85,174],[136,168],[98,50],[138,102],[162,142]],
+};
+turn.pixels = matchAction(bow, turn.from);
+const sit = {
+  pixels: front,
+  from: [[40,10],[125,10],[65,57],[99,57],[83,68],[83,101],[68,174],[99,174],[135,167],[82,21],[139,119],[160,160]],
+};
+sit.to = sit.from;
+// The plume disappears behind the back as she turns. Those two shapes
+// have no corresponding landmarks during this brief change of perspective.
+const pawsAndFace = key => ({
+  ...key,
+  from: [...key.from.slice(0,9), key.from[10], [180,50]],
+  to: [...key.to.slice(0,9), key.to[10], [172,62]],
 });
-report.push(`统一缩放 ${FIT_SCALE}、最大倾角 ±${lean}°（四帧共用一个缩放，循环时不会忽大忽小）`);
+frames.push(between(contact,crouch,0.5), pose([crouch]));
+for (const t of [0.3,0.67,1]) frames.push(between(pawsAndFace(crouch),pawsAndFace(turn),t));
+for (const t of [0.25,0.5,0.75]) frames.push(between(turn,sit,t));
 
-await sharp(strip, { raw: { width: CELL * COLS, height: CELL, channels: 4 } })
-  .png({ compressionLevel: 9 })
-  .toFile(outputPath);
-
-const meta = await sharp(outputPath).metadata();
-if (meta.width !== CELL * COLS || meta.height !== CELL || !meta.hasAlpha) {
-  throw new Error(`invalid airborne strip: ${meta.width}x${meta.height}`);
+// Turn through a head-on tuck on a strong wall rebound. The renderer plays
+// these poses back out on the opposite side, mirroring only at the apex.
+const profile = {
+  ...reach,
+  to: [[47,57],[92,54],[67,93],[48,105],[83,120],[109,65],[98,128],[123,91],
+    [48,140],[73,144],[85,122],[120,119],[144,124],[124,69],[142,53],[156,42]],
+};
+for (const t of [0.12,0.3,0.55,0.8,1]) frames.push(between(glide(0),profile,t));
+for (const shift of [-18,-9,0]) {
+  frames.push(pose([{ ...turn, to: [[64+shift,51],[128+shift,51],[81+shift,89],[111+shift,89],
+    [96+shift,100],[96+shift,119],[75+shift,144],[109+shift,146],[134,124],
+    [104+shift*0.3,42],[142,80],[144-shift*0.4,106]] }]));
 }
-
-// The promise this script makes: bulu.png is read, never written. Re-read it and
-// prove every byte still matches what went in, so the walking animation cannot be
-// changed by a build of the airborne strip.
-const reread = await sharp(sourcePath).ensureAlpha().raw().toBuffer({ resolveWithObject: true });
-if (Buffer.compare(reread.data, sheet.data) !== 0) {
-  throw new Error('bulu.png changed during the build — the airborne pass must only read it');
-}
-
-// …and prove the pass did something: every airborne frame has to differ from the
-// walking pose it was built from, or the row is a copy that would look like walking.
-const written = await sharp(outputPath).ensureAlpha().raw().toBuffer({ resolveWithObject: true });
-for (const [index, frame] of FRAMES.entries()) {
-  const source = readCell(sheet.data, CELL * COLS, frame.from, WALK_ROW);
-  const baked = readCell(written.data, CELL * COLS, index, 0);
-  if (Buffer.compare(source, baked) === 0) {
-    throw new Error(`airborne frame ${index} is a copy of walking pose ${frame.from} — nothing transformed`);
-  }
-}
-
-report.forEach(line => console.log(`  ${line}`));
-console.log(`✓ ${path.relative(root, outputPath)}  (${meta.width}x${meta.height}, ${statSync(outputPath).size} bytes)`);
-console.log('  空中帧由走路姿势旋转/压扁而来；bulu.png 只读未写，走路动画未改动');
+await writeClip('bulu-airborne.webp', frames, 8);

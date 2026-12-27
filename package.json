@@ -8,7 +8,8 @@
   "scripts": {
     "sprites": "node scripts/generate-sprites.mjs",
     "brand-icons": "node scripts/generate-brand-icons.mjs",
-    "bulu-art": "node scripts/build-bulu-art.mjs && node scripts/build-bulu-blink.mjs && node scripts/build-bulu-airborne.mjs",
+    "bulu-art": "node scripts/build-bulu-art.mjs && npm run bulu-motion",
+    "bulu-motion": "node scripts/build-bulu-blink.mjs && node scripts/build-bulu-walk.mjs && node scripts/build-bulu-airborne.mjs && node scripts/build-bulu-clips.mjs",
     "bulu-blink": "node scripts/build-bulu-blink.mjs",
     "bulu-airborne": "node scripts/build-bulu-airborne.mjs",
     "clean": "node scripts/clean-dist.mjs",
@@ -21,7 +22,7 @@
     "tauri:check": "npm run tauri:build && node scripts/run-tauri-check.mjs",
     "typecheck": "tsc --noEmit",
     "test": "npm run verify-surface && npm run test:lite && npm run test:rust",
-    "test:lite": "node scripts/test-lite.mjs && node scripts/test-lite-interactions.mjs && node scripts/test-lite-mask.mjs && node scripts/test-lite-update.mjs",
+    "test:lite": "node scripts/test-lite.mjs && node scripts/test-lite-interactions.mjs && node scripts/test-lite-movement.mjs && node scripts/test-lite-mask.mjs && node scripts/test-lite-update.mjs",
     "test:rust": "cargo test --manifest-path src-tauri/Cargo.toml --lib",
     "verify-comments": "node scripts/verify-comments.mjs",
     "verify-surface": "node scripts/verify-surface.mjs",
